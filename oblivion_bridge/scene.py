@@ -110,6 +110,7 @@ class ActiveScene:
     gather_started: float = 0.0
     walk_track: dict[str, tuple[tuple[float, float, float], float]] = field(default_factory=dict)
     last_hold: float = 0.0
+    hold_targets: dict[str, str] = field(default_factory=dict)
     end_pending_reason: str = ""
     playback_until: float = 0.0
 
@@ -796,7 +797,10 @@ class SceneEngine:
         if len(actors) < 2:
             return
         for actor in actors:
-            target = next(other for other in actors if other.ref != actor.ref)
+            preferred = scene.hold_targets.get(actor.ref, "")
+            target = next((other for other in actors if other.ref == preferred and other.ref != actor.ref), None)
+            if target is None:
+                target = next(other for other in actors if other.ref != actor.ref)
             self._emit({"type": "stage", "action": "engage", "speaker": actor.ref, "target": target.ref})
 
     def _on_speech_start(self) -> None:
@@ -2005,13 +2009,49 @@ class SceneEngine:
         if len(group) < 2:
             return False
         anchor = group[0]
-        # Fighters may speak while they fight, but never get a vanilla walk-over or restraint command.
-        movers = [
-            a for a in group[1:]
-            if not a.in_combat
-            and abs(a.pos[2] - anchor.pos[2]) <= 180.0
-            and distance(a.pos, anchor.pos) > self.config.scene.radiant_meet_units
-        ]
+        # StartConversation attaches a DialoguePackage that yanks a seated or sleeping target out of
+        # furniture. If the first speaker is seated/sleeping and everyone is already within radiant_units
+        # (e.g., tavern patrons around a seated NPC), talk in place. If distant actors need gathering,
+        # redirect the gather anchor to a nearby standing non-combat participant.
+        all_near_first = all(
+            abs(a.pos[2] - anchor.pos[2]) <= 180.0 and distance(a.pos, anchor.pos) <= self.config.scene.radiant_units
+            for a in group[1:]
+        )
+        if anchor.sitting or anchor.sleeping:
+            if all_near_first:
+                movers = []
+            else:
+                co_anchor = next(
+                    (
+                        a for a in group[1:]
+                        if not a.in_combat and not a.sitting and not a.sleeping
+                        and abs(a.pos[2] - anchor.pos[2]) <= 180.0
+                        and distance(a.pos, anchor.pos) <= self.config.scene.radiant_units
+                    ),
+                    None,
+                )
+                if co_anchor is not None:
+                    anchor = co_anchor
+        if anchor.sitting or anchor.sleeping:
+            # Never target a seated/sleeping actor with StartConversation OAIMeet; keep only in-range cast.
+            group = [group[0]] + [
+                a for a in group[1:]
+                if abs(a.pos[2] - anchor.pos[2]) <= 180.0
+                and distance(a.pos, anchor.pos) <= self.config.scene.radiant_units
+            ]
+            if len(group) < 2:
+                return False
+            movers = []
+        else:
+            movers = [
+                a for a in group
+                if a.ref != anchor.ref
+                and not a.in_combat
+                and not a.sitting
+                and not a.sleeping
+                and abs(a.pos[2] - anchor.pos[2]) <= 180.0
+                and distance(a.pos, anchor.pos) > self.config.scene.radiant_meet_units
+            ]
         self.scheduler.record(group, now)
         self.scheduler.reschedule(now)
         self._scene_seq += 1
@@ -2036,8 +2076,8 @@ class SceneEngine:
             if not anchor.in_combat:
                 self._emit({"type": "stage", "action": "engage", "speaker": anchor.ref, "target": movers[0].ref})
                 self._staged_refs.add(anchor.ref)
-            for member in group[1:]:
-                if member not in movers:
+            for member in group:
+                if member.ref != anchor.ref and member not in movers:
                     scene.arrived.add(member.ref)
                     if not member.in_combat:
                         self._emit({"type": "stage", "action": "engage", "speaker": member.ref, "target": anchor.ref})
@@ -2064,6 +2104,10 @@ class SceneEngine:
             actor = world.actor(ref)
             if ref == scene.anchor or actor is None or not world.present(actor) or actor.in_combat:
                 continue
+            if world.cell.interior and actor.room_los is False:
+                self._emit({"type": "stage", "action": "release", "speaker": ref})
+                self._staged_refs.discard(ref)
+                continue
             gap = distance(actor.pos, anchor.pos)
             last = scene.walk_track.get(ref)
             if last is None or distance(last[0], actor.pos) > 25.0:
@@ -2071,6 +2115,12 @@ class SceneEngine:
                 stopped = False
             else:
                 stopped = now - last[1] >= 2.0
+            if actor.room_los is False and gap > self.config.scene.radiant_meet_units:
+                if stopped and now - scene.gather_started >= 5.0:
+                    self._emit({"type": "stage", "action": "release", "speaker": ref})
+                    self._staged_refs.discard(ref)
+                    continue
+                stopped = False
             # Arrived: close, or stopped walking near the anchor. The engine stages its meet-up a few steps apart,
             # so a fixed 150 units missed walkers who had arrived (live 2026-12-01 00:15 "nobody arrived").
             at_deadline = now >= scene.gather_deadline
@@ -2116,9 +2166,11 @@ class SceneEngine:
             self._emit({"type": "stage", "action": "release", "speaker": ref})
         if not group[0].in_combat:
             self._emit({"type": "stage", "action": "engage", "speaker": group[0].ref, "target": group[1].ref})
+            scene.hold_targets[group[0].ref] = group[1].ref
         for member in group[1:]:
             if not member.in_combat:
                 self._emit({"type": "stage", "action": "engage", "speaker": member.ref, "target": group[0].ref})
+                scene.hold_targets[member.ref] = group[0].ref
         self._staged_refs = {a.ref for a in group if not a.in_combat}
         scene.last_hold = now
 
@@ -2167,6 +2219,7 @@ class SceneEngine:
                     other_ref = next((a.ref for a in group if a.ref != ev.speaker), group[0].ref)
                     self._line_seq += 1
                     line_id = self._line_seq
+                    scene.hold_targets[ev.speaker] = other_ref
                     self._pending_lines[line_id] = {
                         "scene": scene_id,
                         "gen": gen,

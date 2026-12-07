@@ -35,6 +35,7 @@ import logging
 import math
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -60,6 +61,57 @@ DEFAULT_STT_URL = "http://127.0.0.1:8080/inference"
 DEFAULT_CLONE_URL = "http://127.0.0.1:8021"
 DEFAULT_CLONE_SERVER = ""
 DEFAULT_FFMPEG = ""
+
+
+def resolve_ffmpeg(configured: str = "", game_root: Path | None = None) -> str:
+    """Locate ffmpeg cleanly without hardcoded developer machine paths."""
+    raw = str(configured or "").strip()
+    if raw:
+        candidate = Path(raw)
+        if candidate.is_file():
+            return str(candidate)
+        found = shutil.which(raw)
+        if found:
+            return found
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    try:
+        import imageio_ffmpeg  # type: ignore
+
+        bundled = str(imageio_ffmpeg.get_ffmpeg_exe() or "")
+        if bundled and Path(bundled).is_file():
+            return bundled
+    except Exception:
+        pass
+    local_app = os.environ.get("LOCALAPPDATA") or ""
+    program_files = os.environ.get("ProgramFiles") or ""
+    candidates: list[Path] = []
+    if game_root is not None:
+        candidates.extend((game_root / "ffmpeg.exe", game_root / "tools" / "ffmpeg.exe"))
+    candidates.extend((ROOT / "ffmpeg.exe", ROOT / "tools" / "ffmpeg.exe"))
+    if local_app:
+        candidates.append(Path(local_app) / "Microsoft" / "WinGet" / "Links" / "ffmpeg.exe")
+    if program_files:
+        candidates.extend((
+            Path(program_files) / "ffmpeg" / "bin" / "ffmpeg.exe",
+            Path(program_files) / "AMD" / "AI_Bundle" / "Amuse" / "ffmpeg.exe",
+        ))
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return raw if raw and raw != "ffmpeg" else ""
+
+
+def resolve_lame(game_root: Path) -> Path:
+    """Locate lame.exe in the game folder, staged root, or PATH."""
+    for candidate in (game_root / "lame.exe", ROOT / "lame.exe"):
+        if candidate.is_file():
+            return candidate
+    found = shutil.which("lame")
+    if found and Path(found).is_file():
+        return Path(found)
+    return game_root / "lame.exe"
 
 CAPTURE_RATE = 16000
 FRAME_MS = 30
@@ -120,7 +172,7 @@ def voice_settings(game_root: Path) -> dict[str, str]:
         "stt_server": ini.get("Voice", "STTServer", fallback="").strip(),
         "clone_url": ini.get("Voice", "CloneServerURL", fallback="").strip() or DEFAULT_CLONE_URL,
         "clone_server": ini.get("Voice", "CloneServerScript", fallback="").strip() or DEFAULT_CLONE_SERVER,
-        "ffmpeg": ini.get("Voice", "FFmpegPath", fallback="").strip() or DEFAULT_FFMPEG,
+        "ffmpeg": resolve_ffmpeg(ini.get("Voice", "FFmpegPath", fallback="").strip() or DEFAULT_FFMPEG, game_root),
     }
 
 
@@ -348,8 +400,8 @@ class VoiceService:
         self.stt_server = stt_server
         self.clone_url = clone_url.rstrip("/")
         self.clone_server = clone_server
-        self.ffmpeg_path = ffmpeg_path
-        self.lame_path = self.game_root / "lame.exe"
+        self.ffmpeg_path = resolve_ffmpeg(ffmpeg_path, self.game_root)
+        self.lame_path = resolve_lame(self.game_root)
         self.loudness = LoudnessTracker(calibration_path)
         self.echo_filter = EchoFilter()
 
@@ -408,7 +460,7 @@ class VoiceService:
         device, device_problem = self.capture_device()
         stt_ok = self.stt_answering()
         clone_ok = self.clone_answering()
-        encoder_ok = Path(self.ffmpeg_path).is_file() or self.lame_path.is_file()
+        encoder_ok = (bool(self.ffmpeg_path) and Path(self.ffmpeg_path).is_file()) or self.lame_path.is_file()
         lip_model = next(
             (str(d / "lip_model.pt") for d in default_lip_cache_dirs(self.game_root) if (d / "lip_model.pt").is_file()),
             "",
@@ -575,8 +627,8 @@ class VoiceService:
         """Encode WAV to Oblivion-compatible 44.1 kHz mono 64 kbps CBR MP3 (atomic replace)."""
         mp3_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_mp3 = mp3_path.with_suffix(".mp3tmp")
-        ffmpeg = Path(self.ffmpeg_path)
-        if ffmpeg.is_file():
+        ffmpeg = Path(self.ffmpeg_path) if self.ffmpeg_path else None
+        if ffmpeg is not None and ffmpeg.is_file():
             # Prevent clipping without shifting start time so MP3 and neural .lip stay sample-aligned.
             af = "alimiter=limit=0.95"
             cmd = [

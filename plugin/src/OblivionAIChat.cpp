@@ -587,7 +587,15 @@ void log_vanilla_subtitle_main() {
     const char* shown = nullptr;
     if (!textTile->GetStringValue(kTileValue_string, &shown) || !shown || !*shown) return;
     const std::string text(shown);
-    if (text.find_first_not_of(" \t\r\n") == std::string::npos) return;
+    if (text.find_first_not_of(" \t\r\n") == std::string::npos) {
+        if (g_lastAiSubtitle.empty()) {
+            clear_subtitle_main();
+        } else {
+            textTile->UpdateString(kTileValue_string, g_lastAiSubtitle.c_str());
+            textTile->UpdateFloat(kTileValue_visible, 2.0f);
+        }
+        return;
+    }
     if (text == g_lastAiSubtitle || text.find("(OblivionAIChat slot") != std::string::npos) return;
     const bool first_seen = text != g_lastVanillaLogged;
     if (first_seen) g_lastVanillaLogged = text;
@@ -1228,6 +1236,8 @@ void set_chatter_suppressed_main(bool suppress) {
 
 std::unordered_map<UInt32, std::string> g_heldRefs;  // main thread only: who is held, facing whom
 std::unordered_map<UInt32, std::string> g_unrestrainedSkipLogged;  // avoid repeating 2 s hold-skip logs
+std::unordered_map<UInt32, ULONGLONG> g_recentSitSleepUntil;     // 4 s grace after exiting furniture
+std::unordered_map<UInt32, bool> g_cachedRoomLos;                // cached player-to-actor Havok GetLineOfSight
 
 bool same_playable_space_main(TESObjectREFR* a, TESObjectREFR* b) {
     if (!a || !b || !a->parentCell || !b->parentCell) return false;
@@ -1241,8 +1251,15 @@ const char* restrain_skip_reason_main(Actor* actor, TESObjectREFR* listener) {
     if (actor->IsInCombat(false)) return "combat";
     if (actor->horseOrRider != nullptr) return "mounted";
     const UInt8 sitSleep = actor->GetSitSleepState();
+    const ULONGLONG nowTick = GetTickCount64();
     if (sitSleep != 0) {
+        g_recentSitSleepUntil[actor->refID] = nowTick + 4000ULL;
         return (sitSleep >= 3 && sitSleep <= 5) ? "seated" : "sleeping-or-transition";
+    }
+    auto sitIt = g_recentSitSleepUntil.find(actor->refID);
+    if (sitIt != g_recentSitSleepUntil.end()) {
+        if (nowTick < sitIt->second) return "furniture-exit";
+        g_recentSitSleepUntil.erase(sitIt);
     }
     if (listener && same_playable_space_main(actor, listener)) {
         const float dz = std::fabs(actor->posZ - listener->posZ);
@@ -1254,6 +1271,30 @@ const char* restrain_skip_reason_main(Actor* actor, TESObjectREFR* listener) {
     return nullptr;
 }
 
+bool player_has_room_los_main(PlayerCharacter* player, Actor* act, bool allowEval, bool fallbackLos) {
+    if (!player || !player->parentCell || !act || act->IsDisabled() ||
+        static_cast<TESObjectREFR*>(act)->IsDead(false) || !act->parentCell ||
+        !same_playable_space_main(player, act)) {
+        return false;
+    }
+    const float dx = act->posX - player->posX;
+    const float dy = act->posY - player->posY;
+    const float dz = act->posZ - player->posZ;
+    if (dx * dx + dy * dy + dz * dz > 2200.0f * 2200.0f) return fallbackLos;
+    if (!allowEval || !static_cast<TESObjectREFR*>(player)->GetNiNode() ||
+        !static_cast<TESObjectREFR*>(act)->GetNiNode() || !g_commandTable) {
+        auto it = g_cachedRoomLos.find(act->refID);
+        return it != g_cachedRoomLos.end() ? it->second : fallbackLos;
+    }
+    const CommandInfo* losCmd = g_commandTable->GetByName("GetLineOfSight");
+    if (!losCmd || !losCmd->eval) return fallbackLos;
+    double res = 0.0;
+    if (!losCmd->eval(player, act, nullptr, &res) || !std::isfinite(res)) return fallbackLos;
+    const bool clear = (res >= 0.5);
+    g_cachedRoomLos[act->refID] = clear;
+    return clear;
+}
+
 TESObjectREFR* stage_target_main(const std::string& target) {
     if (target.empty() || target == "player") return g_thePlayer ? *g_thePlayer : nullptr;
     if (!safe_token(target, 12)) return nullptr;
@@ -1261,7 +1302,7 @@ TESObjectREFR* stage_target_main(const std::string& target) {
     return form ? OBLIVION_CAST(form, TESForm, TESObjectREFR) : nullptr;
 }
 
-bool face_actor_toward_main(TESObjectREFR* speaker, const std::string& target) {
+bool face_actor_toward_main(TESObjectREFR* speaker, const std::string& target, double minTurnDegrees = 25.0) {
     if (!g_consoleInterface || !speaker || speaker->IsDisabled() || speaker->IsDead(false)) return false;
     Actor* actor = OBLIVION_CAST(speaker, TESObjectREFR, Actor);
     TESObjectREFR* listener = stage_target_main(target);
@@ -1276,6 +1317,9 @@ bool face_actor_toward_main(TESObjectREFR* speaker, const std::string& target) {
     if (!headingCommand || !headingCommand->eval) return false;
     double relativeHeading = 0.0;
     if (!headingCommand->eval(speaker, listener, nullptr, &relativeHeading) || !std::isfinite(relativeHeading)) return false;
+    // Within +-25 deg, Look alone handles natural head/upper-body turning without
+    // resetting the actor's NiNode/Havok proxy via SetAngle Z.
+    if (std::fabs(relativeHeading) <= minTurnDegrees) return true;
     double absoluteHeading = speaker->rotZ * kRadToDeg + relativeHeading;
     if (!std::isfinite(absoluteHeading)) return false;
     absoluteHeading = std::fmod(absoluteHeading, 360.0);
@@ -1301,6 +1345,8 @@ void release_staged_actor_main(UInt32 speaker_ref, TESObjectREFR* refr) {
 
 void release_all_staged_main(const char* reason) {
     g_unrestrainedSkipLogged.clear();
+    g_recentSitSleepUntil.clear();
+    g_cachedRoomLos.clear();
     if (g_heldRefs.empty()) return;
     std::vector<UInt32> refs;
     refs.reserve(g_heldRefs.size());
@@ -1354,20 +1400,46 @@ void apply_stage_main(UInt32 speaker_ref, const std::string& action, const std::
             return;
         }
         g_unrestrainedSkipLogged.erase(speaker_ref);
-        face_actor_toward_main(refr, lookTarget);
-        std::string cmdLook = "Look " + lookTarget;
-        g_consoleInterface->RunScriptLine2(cmdLook.c_str(), refr, true);
-        g_consoleInterface->RunScriptLine2("SetRestrained 1", refr, true);
         auto it = g_heldRefs.find(speaker_ref);
-        if (it == g_heldRefs.end() || it->second != lookTarget) {  // log changes only; the bridge re-holds every 5 s
+        const bool sameTarget = (it != g_heldRefs.end() && it->second == lookTarget);
+        if (!sameTarget) {
+            face_actor_toward_main(refr, lookTarget, 25.0);
+            std::string cmdLook = "Look " + lookTarget;
+            g_consoleInterface->RunScriptLine2(cmdLook.c_str(), refr, true);
             g_heldRefs[speaker_ref] = lookTarget;
             log_line("scene: holding " + hex_form_id(speaker_ref) + " in place, facing " + lookTarget);
         }
+        g_consoleInterface->RunScriptLine2("SetRestrained 1", refr, true);
     } else if (action == "gather") {
         // Walk over to the scene's anchor before the AI talk starts. Native StartConversation (0x0050AE10,
         // oblivion-1.2.0416) paths the caller to any loaded actor (no persistence requirement, unlike a package
         // target); the silent OAIMeet topic keeps vanilla chatter out of it.
         if (!safe_token(target, 12)) return;
+        Actor* walker = OBLIVION_CAST(refr, TESObjectREFR, Actor);
+        TESObjectREFR* targetRef = stage_target_main(target);
+        Actor* targetActor = targetRef ? OBLIVION_CAST(targetRef, TESObjectREFR, Actor) : nullptr;
+        if (!walker || walker->IsInCombat(false) || walker->horseOrRider != nullptr || walker->GetSitSleepState() != 0 ||
+            !targetActor || targetActor->IsDisabled() || targetRef->IsDead(false) ||
+            targetActor->IsInCombat(false) || targetActor->horseOrRider != nullptr || targetActor->GetSitSleepState() != 0 ||
+            !same_playable_space_main(refr, targetRef) || std::fabs(refr->posZ - targetRef->posZ) > 180.0f) {
+            if (g_unrestrainedSkipLogged[speaker_ref] != "gather-skip") {
+                g_unrestrainedSkipLogged[speaker_ref] = "gather-skip";
+                log_line("scene: skipped gather for " + hex_form_id(speaker_ref) + " -> " + target + " (seated/combat/mounted/vertical)");
+            }
+            return;
+        }
+        PlayerCharacter* player = g_thePlayer ? *g_thePlayer : nullptr;
+        const bool allowLos = !g_menuOpen.load() && !IsConsoleOpen();
+        const bool interiorBlocked = player && player->parentCell && player->parentCell->IsInterior() &&
+            (!player_has_room_los_main(player, walker, allowLos, true) ||
+             !player_has_room_los_main(player, targetActor, allowLos, true));
+        if (interiorBlocked) {
+            if (g_unrestrainedSkipLogged[speaker_ref] != "gather-los-skip") {
+                g_unrestrainedSkipLogged[speaker_ref] = "gather-los-skip";
+                log_line("scene: skipped gather for " + hex_form_id(speaker_ref) + " -> " + target + " (separate room / blocked LOS)");
+            }
+            return;
+        }
         const std::string cmd = "StartConversation " + target + " OAIMeet";
         g_consoleInterface->RunScriptLine2(cmd.c_str(), refr, true);
         log_line("scene: " + hex_form_id(speaker_ref) + " walking over to " + target + " (" + cmd + ")");
@@ -1919,6 +1991,8 @@ void capture_and_send_snapshot_main() {
 
             const float baseHp = act->GetCalculatedBaseAV(kActorVal_Health);
             const float hpPct = (baseHp > 0.0f) ? (100.0f * act->GetAV_F(kActorVal_Health) / baseHp) : 100.0f;
+            const bool allowLosEval = !menu_open && !IsConsoleOpen();
+            const bool roomLos = player_has_room_los_main(player, act, allowLosEval, pDetLos);
             const EquippedSummary aEquip = inspect_equipped(act, 8);
             std::string aFacFlat, aFacDetailed;
             build_actor_factions_json(act->baseForm, 6, aFacFlat, aFacDetailed);
@@ -1966,6 +2040,7 @@ void capture_and_send_snapshot_main() {
                  << ",\"factions_detailed\":" << aFacDetailed
                  << ",\"major_skills\":" << majorSkillsJson.str()
                  << ",\"skills\":" << actor_skills_json(act)
+                 << ",\"room_los\":" << (roomLos ? "true" : "false")
                  << ",\"player_detection\":{\"state\":" << pDetState << ",\"los\":" << (pDetLos ? "true" : "false") << "}"
                  << ",\"sees\":[" << seesJson.str() << "]}";
         }

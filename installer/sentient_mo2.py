@@ -99,9 +99,14 @@ class SentientStartup(mobase.IPluginTool):
         private = local_app_data / "Sentient/python-3.12.10/python.exe"
         interpreter = str(private) if private.is_file() else str(settings.get("python") or "")
         if not interpreter or not Path(interpreter).is_file():
-            print(f"Sentient: run Install Sentient.cmd to prepare Python for {root}.")
+            print(f"Sentient: run Install Sentient.cmd or sentient_oblivion_setup.pyw to prepare Python for {root}.")
             return True
-        argv = [interpreter, "-E", "-s", "-B", str(bootstrap), key, str(stop), str(os.getpid())]
+        try:
+            is_private = private.is_file() and Path(interpreter).resolve() == private.resolve()
+        except OSError:
+            is_private = False
+        flags = ["-E", "-s", "-B"] if is_private else ["-E", "-B"]
+        argv = [interpreter, *flags, str(bootstrap), key, str(stop), str(os.getpid())]
         if key == "oblivion":
             ini = self.organizer.resolvePath("OBSE/Plugins/OblivionAIChat.ini")
             if ini and Path(ini).is_file():

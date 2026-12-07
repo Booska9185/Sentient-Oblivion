@@ -1,6 +1,6 @@
 """Sentient Map Engine: colour core, shared by all seven games and stamped into each game's package.
 
-Shared colour core module stamped into the Sentient game packages.
+The master copy lives in Sentient Map Engine. Edit it there and run ``stamp.py``.
 Never edit the stamped copies in the games.
 
 What it reproduces, engine by engine:

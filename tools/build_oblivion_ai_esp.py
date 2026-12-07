@@ -10,9 +10,14 @@ Record map (local FormIDs 0x01000800..0x01000827, master: ``Oblivion.esm``):
 - ``0x01000820..0x01000827`` INFO slots 0..7, each conditioned on
   ``GetGlobalValue OAISlot == slot`` so rotating 8 slots avoids file-lock
   collisions while prefetched lines stream in.
-- ``0x01000811`` DIAL ``OAIMeet`` + ``0x01000830`` INFO — one silent, empty line.
+- ``0x01000811`` DIAL ``OAIMeet`` + ``0x01000830`` INFO — one single-space (``" "``) goodbye line.
   ``StartConversation <anchor> OAIMeet`` makes a radiant NPC walk over to the
   scene's anchor without vanilla chatter; the AI talk starts once they meet.
+  Uses ``" "`` instead of an empty ``""`` NAM1 because Oblivion's
+  ``DialogueResponse::GetSaveSize`` (``0x006B8460``) and ``SaveGame`` (``0x006B84A0``)
+  unconditionally ``strlen`` ``BSStringT::m_data`` without a NULL check when saving
+  during an active walk-over, whereas ``" "`` (matching all 70 silent INFO records
+  in vanilla ``Oblivion.esm``) allocates a valid ``" \0"`` buffer.
 
 Writes to ``plugin/build/OblivionAIChat.esp`` by default (never touches ``Data/``).
 """
@@ -170,7 +175,7 @@ def build_esp_bytes() -> bytes:
             _sub(b"DATA", struct.pack("<BBB", 1, 0, 0x01)),
             _sub(b"QSTI", struct.pack("<I", FID_QUEST)),
             _sub(b"TRDT", struct.pack("<IIIB3x", 0, 50, 0, 1)),
-            _sub(b"NAM1", b"\x00"),  # silent: no text and no voice file
+            _sub(b"NAM1", _zstr(" ")),  # single space avoids NULL BSStringT::m_data crash on save (0x006B8480)
             _sub(b"NAM2", b"\x00"),
             _sub(b"SCHR", bytes(20)),
         ],

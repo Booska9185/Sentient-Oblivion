@@ -21,6 +21,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from urllib.parse import urlsplit
 import zipfile
 from pathlib import Path
 from typing import Callable, Optional
@@ -57,7 +58,7 @@ GAMES = {
                  "loader": "obse_loader.exe", "extender": "OBSE/xOBSE", "esp": "OblivionAIChat.esp",
                  "dll": "Data/OBSE/Plugins/OblivionAIChat.dll",
                  "setup": "sentient_oblivion_setup.pyw", "launcher": "sentient_oblivion_launcher.pyw",
-                 "archive_name": "OblivionAIChat-{version}-Nexus.zip"},
+                 "archive_name": "Sentient Oblivion-{version}-Nexus.zip"},
     "morrowind": {"title": "Sentient Morrowind", "game": "Morrowind", "exe": "Morrowind.exe",
                   "setup": "sentient_morrowind_setup.pyw", "launcher": "sentient_morrowind_launcher.pyw",
                   "archive_name": "Sentient_Morrowind_Public_Release {version}.zip"},
@@ -104,6 +105,31 @@ def using_runtime(python: str | Path) -> bool:
         return False
 
 
+def python_flags(python: str | Path) -> list[str]:
+    """Keep -s only for Sentient's isolated runtime so user-site packages work on system Python."""
+    return ["-E", "-s"] if using_runtime(python) else ["-E"]
+
+
+def active_python(windowed: bool = False) -> Optional[Path]:
+    """Return Sentient's private Python if unpacked, else the running/installed system Python."""
+    bundled = runtime_python(windowed=windowed)
+    if bundled is not None:
+        return bundled
+    current = Path(sys.executable) if sys.executable else None
+    if current and current.is_file():
+        if windowed and current.name.lower() == "python.exe":
+            alt = current.with_name("pythonw.exe")
+            if alt.is_file():
+                return alt
+        elif not windowed and current.name.lower() == "pythonw.exe":
+            alt = current.with_name("python.exe")
+            if alt.is_file():
+                return alt
+        return current
+    found = shutil.which("pythonw" if windowed else "python")
+    return Path(found) if found else None
+
+
 def _run(cmd: list[str], timeout: Optional[float] = None, **kw) -> subprocess.CompletedProcess:
     env = dict(os.environ, NO_COLOR="1", FORCE_COLOR="0")
     return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
@@ -126,7 +152,7 @@ def pip_install(python: str | Path, packages: list[str], log: Log) -> None:
         extra = []
     else:
         extra = ["--user"]
-    result = _run([str(python), *PY_FLAGS, "-m", "pip", "install", "--disable-pip-version-check",
+    result = _run([str(python), *python_flags(python), "-m", "pip", "install", "--disable-pip-version-check",
                    "--no-warn-script-location", "--upgrade", *extra, *packages], 1800)
     for line in (result.stdout + result.stderr).strip().splitlines()[-3:]:
         log("  " + line)
@@ -173,7 +199,8 @@ def local_ai(game_root: Path, *, oblivion_ini: Optional[Path] = None) -> Optiona
 def server_models(url: str) -> Optional[list[str]]:
     try:
         req = urllib.request.Request(url.rstrip("/") + "/models", headers={"User-Agent": "Sentient-oneclick/1.0"})
-        with urllib.request.urlopen(req, timeout=3) as response:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=3) as response:
             payload = json.loads(response.read().decode("utf-8", "replace"))
         return [str(m.get("id")) for m in payload.get("data", []) if m.get("id")]
     except Exception:
@@ -257,26 +284,68 @@ def ensure_ai_running(game_root: Path, log: Log, *, oblivion_ini: Optional[Path]
     if ai is None:
         return
     url, model = ai
-    models = server_models(url)
-    if models is not None and any(m.lower() == model.lower() for m in models):
+    target = urlsplit(url)
+    if target.hostname not in {"127.0.0.1", "localhost", "::1"}:
+        log(f"Using the configured model server at {target.hostname}.")
         return
+    models = server_models(url)
     lms = lms_exe()
     if lms is None:
+        if models and model.casefold() in {entry.casefold() for entry in models}:
+            return
         raise RuntimeError("LM Studio is not installed. Run Install Sentient again and keep 'AI model' ticked.")
     if models is None:
         log("Starting LM Studio's server ...")
-        port = re.search(r":(\d+)", url.split("//", 1)[-1])
-        _run([str(lms), "server", "start", *(["--port", port.group(1)] if port else [])], 120)
-        for _ in range(60):
+        command = [str(lms), "server", "start", "--port", str(target.port or 1234)]
+        result = _run(command, 90)
+        if result.returncode and server_models(url) is None:
+            app = lm_studio_app()
+            if app is None:
+                raise RuntimeError("LM Studio's app could not be located. Run Install Sentient again.")
+            # The CLI normally starts this service itself. Direct startup also handles a stale CLI install record.
+            subprocess.Popen([str(app), "--run-as-service"], cwd=app.parent, creationflags=CREATE_NO_WINDOW,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for _ in range(12):
+                time.sleep(2)
+                result = _run(command, 90)
+                if result.returncode == 0 or server_models(url) is not None:
+                    break
+        for _ in range(45):
             if server_models(url) is not None:
                 break
             time.sleep(1)
         else:
-            raise RuntimeError("LM Studio's server did not start. Open LM Studio and start its server (Developer tab).")
-    loaded = server_models(url) or []
-    if not any(m.lower() == model.lower() for m in loaded):
-        log(f"Loading {model} (first time after a restart takes up to a minute) ...")
-        result = _run([str(lms), "load", model, "--yes"], 600)
+            raise RuntimeError("LM Studio's server did not start. " + (result.stderr or result.stdout).strip()[-300:])
+    status = _run([str(lms), "ps", "--json"], 30)
+    if status.returncode and models and model.casefold() in {entry.casefold() for entry in models}:
+        log("The configured model is already served by an existing local server.")
+        return
+    try:
+        loaded = json.loads(status.stdout or "[]")
+        if isinstance(loaded, dict):
+            loaded = loaded.get("models", [])
+        loaded = {str(row.get("identifier") or row.get("id") or "").casefold()
+                  for row in loaded if isinstance(row, dict)}
+    except (TypeError, ValueError):
+        loaded = set()
+    if model.casefold() not in loaded:
+        selector = model
+        if model.casefold() == "google/gemma-4-12b-qat":
+            # LM Studio may store this under the repository key published by lmstudio-community.
+            inventory = _run([str(lms), "ls", "--json"], 60)
+            try:
+                rows = json.loads(inventory.stdout or "[]")
+                if isinstance(rows, dict):
+                    rows = rows.get("models", [])
+                compatible = [row for row in rows if isinstance(row, dict) and row.get("modelKey")
+                              and "gemma-4-12b" in str(row).casefold() and "qat" in str(row).casefold()]
+                if compatible and not any(str(row["modelKey"]).casefold() == model.casefold() for row in compatible):
+                    compatible.sort(key=lambda row: "q4_0" not in str(row).casefold())
+                    selector = str(compatible[0].get("path") or compatible[0]["modelKey"])
+            except (TypeError, ValueError):
+                pass
+        log(f"Loading {model} in LM Studio ...")
+        result = _run([str(lms), "load", selector, "--identifier", model, "--yes"], 600)
         if result.returncode != 0:
             raise RuntimeError(f"LM Studio could not load {model}: " + (result.stdout + result.stderr).strip()[-300:])
     log("AI model is loaded.")
@@ -349,6 +418,29 @@ def find_mo2(game_root: Path, package_root: Optional[Path] = None) -> Optional[d
     return None
 
 
+def install_mo2_startup(game_root: Path, package_root: Path, log: Log) -> bool:
+    """Install the global MO2 plugin without changing any profile or executable entry."""
+    instance = find_mo2(game_root, package_root)
+    exe = instance["exe"] if instance else None
+    if exe is None:
+        possible = (_running_mo2(), _nxm_handler_dir(), *(package_root.parents))
+        exe = next((folder / "ModOrganizer.exe" for folder in possible
+                    if folder and (folder / "ModOrganizer.exe").is_file()), None)
+    if exe is None:
+        return False
+    source = package_root / "sentient_mo2.py"
+    target = exe.parent / "plugins/sentient_mo2.py"
+    if not target.parent.is_dir():
+        raise RuntimeError(f"MO2's plugins folder was not found at {target.parent}.")
+    content = source.read_bytes()
+    if not target.is_file() or target.read_bytes() != content:
+        staged = target.with_suffix(".stage")
+        staged.write_bytes(content)
+        staged.replace(target)
+        log("Installed Sentient Startup for MO2. Restart MO2 once to load it.")
+    return True
+
+
 def mo2_title(mo2: dict, loader: str) -> str:
     """The title of the MO2 executable that runs this game's script-extender loader."""
     text = mo2["text"].split("[customExecutables]", 1)[-1].split("\n[", 1)[0]
@@ -364,15 +456,15 @@ def launch_game(cfg: dict, game_root: Path, package_root: Optional[Path] = None)
     """Start the game the right way and say how it was started."""
     mo2 = find_mo2(game_root, package_root)
     if mo2 and mo2["exe"]:
-        title = mo2_title(mo2, cfg["loader"])
+        title = mo2_title(mo2, cfg.get("loader", cfg["exe"]))
         if title:
             subprocess.Popen([str(mo2["exe"]), f"moshortcut://{mo2['instance']}:{title}"], creationflags=DETACHED,
                              close_fds=True)
             return f"Starting {cfg['game']} through Mod Organizer 2 ({title})."
         subprocess.Popen([str(mo2["exe"])], creationflags=DETACHED, close_fds=True)
-        return (f"Mod Organizer 2 is open: pick {cfg['loader']} in its Run list and press Run "
+        return (f"Mod Organizer 2 is open: pick {cfg.get('loader', cfg['exe'])} in its Run list and press Run "
                 f"(add it under Executables once if it is not listed).")
-    loader = game_root / cfg["loader"]
+    loader = game_root / cfg.get("loader", cfg["exe"])
     if not loader.is_file():
         raise RuntimeError(f"{cfg['loader']} was not found in {game_root}. Install {cfg['extender']} first.")
     subprocess.Popen([str(loader)], cwd=str(game_root), creationflags=DETACHED, close_fds=True)
@@ -432,7 +524,7 @@ def create_shortcut(name: str, target: Path, arguments: str, workdir: Path, icon
               "if($env:SC_ICON){$s.IconLocation=$env:SC_ICON};$s.Save()")
     env = dict(os.environ, SC_LINK=str(link), SC_TARGET=str(target), SC_ARGS=arguments, SC_DIR=str(workdir),
                SC_ICON=f"{icon},0" if icon and icon.is_file() else "")
-    result = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script], env=env,
+    result = subprocess.run(["powershell", "-NoProfile", "-Command", script], env=env,
                             capture_output=True, text=True, creationflags=CREATE_NO_WINDOW, timeout=60)
     if result.returncode != 0 or not link.is_file():
         raise RuntimeError("could not create the desktop shortcut: " + (result.stderr or "").strip()[-200:])
@@ -440,8 +532,9 @@ def create_shortcut(name: str, target: Path, arguments: str, workdir: Path, icon
 
 
 def play_shortcut(cfg: dict, game_root: Path) -> Path:
-    pythonw = runtime_python(windowed=True)
+    pythonw = active_python(windowed=True)
     if pythonw is None:
-        raise RuntimeError("the private Python is missing; run Install Sentient again.")
-    return create_shortcut(f"Play {cfg['title']}", pythonw, f'{" ".join(PY_FLAGS)} "{game_root / cfg["launcher"]}" --play',
+        raise RuntimeError("Python could not be found; install Python 3.10+ or run Install Sentient again.")
+    flags = " ".join(python_flags(pythonw))
+    return create_shortcut(f"Play {cfg['title']}", pythonw, f'{flags} "{game_root / cfg["launcher"]}" --play',
                            game_root, game_root / cfg["exe"])

@@ -85,6 +85,10 @@ class AwarenessTracker:
 
     @staticmethod
     def _effective_los(actor: Actor, player: Player) -> bool:
+        if actor.room_los is False:
+            return False
+        if actor.room_los is True:
+            return True
         if actor.player_detection.los:
             return True
         if player.crosshair == actor.ref and not player.invisible and player.chameleon < 80.0:
@@ -95,6 +99,8 @@ class AwarenessTracker:
     def sees(actor: Actor, player: Player) -> bool:
         if player.invisible or player.chameleon >= 80.0:
             return False
+        if actor.room_los is False:
+            return False
         if actor.player_detection.sees:
             return True
         if player.sneaking:
@@ -103,6 +109,8 @@ class AwarenessTracker:
             return True
         gap = distance(actor.pos, player.pos)
         dz = abs(actor.pos[2] - player.pos[2])
+        if actor.room_los is True and gap <= 420.0 and dz <= 160.0 and (gap <= 220.0 or facing_offset(player, actor.pos) <= 75.0):
+            return True
         if player.crosshair == actor.ref and gap <= 450.0 and dz <= 180.0:
             return True
         return gap <= 180.0 and dz <= 120.0 and (actor.player_detection.los or facing_offset(player, actor.pos) <= 45.0)
@@ -116,7 +124,8 @@ class AwarenessTracker:
             return SEES
         if now - self._detected.get(actor.ref, -math.inf) <= self.settings.recently_detected_seconds:
             if (
-                not player.invisible
+                actor.room_los is not False
+                and not player.invisible
                 and player.chameleon < 80.0
                 and not player.sneaking
                 and distance(actor.pos, player.pos) <= 320.0

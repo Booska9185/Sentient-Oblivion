@@ -356,6 +356,58 @@ class GatheringTests(unittest.TestCase):
         self.assertIn({"type": "stage", "action": "release", "speaker": "00000001"}, self.stages("release"))
         self.assertNotIn("00000001", self.engine._staged_refs)
 
+    def test_seated_anchor_with_nearby_patrons_starts_in_place_without_gather(self) -> None:
+        base = world_with([(0, 100), (170, 100), (207, 100)])
+        actors = (dataclasses.replace(base.actors[0], sitting=True), base.actors[1], base.actors[2])
+        tavern = dataclasses.replace(base, actors=actors)
+
+        self.assertTrue(self.engine._start_radiant(tavern, 100.0, force=False, group=list(actors)))
+        self.assertEqual(self.engine.active_scene.phase, "talk")
+        self.assertEqual(self.stages("gather"), [])
+
+    def test_distant_walkers_gather_to_standing_co_anchor_instead_of_seated_npc(self) -> None:
+        base = world_with([(0, 100), (170, 100), (650, 100), (700, 100)])
+        actors = (
+            dataclasses.replace(base.actors[0], sitting=True),
+            base.actors[1],
+            base.actors[2],
+            dataclasses.replace(base.actors[3], sitting=True),
+        )
+        tavern = dataclasses.replace(base, actors=actors)
+
+        self.assertTrue(self.engine._start_radiant(tavern, 100.0, force=False, group=list(actors)))
+        self.assertEqual(self.engine.active_scene.phase, "gathering")
+        gathers = self.stages("gather")
+        self.assertEqual(len(gathers), 1)
+        self.assertEqual(gathers[0]["speaker"], "00000003")
+        self.assertEqual(gathers[0]["target"], "00000002")  # standing co-anchor, never seated 00000001
+
+    def test_interior_room_los_false_blocks_radiant_recruitment_while_same_room_patrons_talk(self) -> None:
+        base = world_with([(150, 0), (180, 20), (300, 20)], cell_name="Olav's Tap and Tack")
+        cell_id = "000302F4"
+        actors = (
+            dataclasses.replace(base.actors[0], cell=cell_id, room_los=False),
+            dataclasses.replace(base.actors[1], cell=cell_id, room_los=True, player_detection=Detection(state=0, los=False)),
+            dataclasses.replace(base.actors[2], cell=cell_id, room_los=True, player_detection=Detection(state=0, los=False)),
+        )
+        interior = dataclasses.replace(base, cell=Cell(id=cell_id, name="Olav's Tap and Tack", interior=True), actors=actors)
+        sched = RadiantScheduler(SceneSettings(), random.Random(7))
+        picked = sched.pick(interior, set(), 100.0, force=False)
+        self.assertEqual({a.ref for a in picked}, {"00000002", "00000003"})
+        reasons = sched._eligibility_reasons(actors[0], interior, set(), 100.0)
+        self.assertIn("separate-room", reasons)
+
+    def test_awareness_sees_respects_blocked_room_los_even_at_close_range(self) -> None:
+        from oblivion_bridge.hearing import AwarenessTracker
+
+        blocked = Actor(
+            ref="00036265", name="Skjorta", race="Nord", sex="female",
+            pos=(0.0, 150.0, 0.0), room_los=False, player_detection=Detection(state=0, los=False),
+        )
+        player = Player(ref="00000014", name="Booska", pos=(0.0, 0.0, 0.0), heading=0.0)
+        self.assertFalse(AwarenessTracker.sees(blocked, player))
+
+
 
 class OAIMeetTopicTests(unittest.TestCase):
     def test_esp_has_a_silent_meet_topic_for_start_conversation(self) -> None:
@@ -378,7 +430,8 @@ class OAIMeetTopicTests(unittest.TestCase):
         info_sig, info = records[build.FID_MEET_INFO]
         self.assertEqual((dial_sig, info_sig), (b"DIAL", b"INFO"))
         self.assertIn(b"OAIMeet\x00", dial)
-        self.assertIn(b"NAM1\x01\x00\x00", info)  # empty line: nothing shown, nothing voiced
+        self.assertIn(b"NAM1\x02\x00 \x00", info)  # single-space silent line: avoids NULL BSStringT::m_data crash on save
+        self.assertNotIn(b"NAM1\x01\x00\x00", info)
         self.assertIn(b"DATA\x03\x00\x01\x00\x01", info)  # Conversation, Goodbye: no vanilla follow-up
         self.assertNotIn(b"CTDA", info)
         self.assertEqual(struct.unpack_from("<I", esp, 30)[0], 22)  # TES4 HEDR record count

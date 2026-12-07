@@ -52,7 +52,7 @@ def read_install() -> tuple[Path, Path]:
         game_root = Path(state["game_root"])
         package_root = Path(state["package_root"])
     except (OSError, ValueError, TypeError, KeyError):
-        raise RuntimeError("Run Install Sentient.cmd and select your Oblivion folder first.") from None
+        raise RuntimeError("Run Install Sentient.cmd or sentient_oblivion_setup.pyw and select your Oblivion folder first.") from None
     return game_root, package_root
 
 
@@ -81,7 +81,7 @@ def virtual_ini(package_root: Path, mo2: dict | None) -> Path | None:
         if path.is_file():
             return path
         raise RuntimeError("OblivionAIChat.ini is missing from the MO2 mod. Reinstall the archive in MO2, "
-                           "enable the mod, and run Install Sentient.cmd from its folder.")
+                           "enable the mod, and run Install Sentient.cmd or sentient_oblivion_setup.pyw from its folder.")
     return None
 
 
@@ -117,16 +117,23 @@ def update_python(ini_path: Path, python: Path) -> None:
     update_ini(ini_path, "Bridge", "PythonExecutable", str(python))
 
 
-def save_install(game_root: Path) -> None:
-    payload = json.dumps({"game_root": str(game_root), "package_root": str(PACKAGE_ROOT)}) + "\n"
+def _write_json_atomic(path: Path, data: dict) -> None:
+    payload = json.dumps(data) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as pending:
+        pending.write(payload)
+    try:
+        Path(pending.name).replace(path)
+    finally:
+        Path(pending.name).unlink(missing_ok=True)
+
+
+def save_install(game_root: Path, python: Path | None = None) -> None:
+    install_payload = {"game_root": str(game_root), "package_root": str(PACKAGE_ROOT)}
     for state in (game_root / ".sentient_oblivion_launcher.json", install_state()):
-        state.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=state.parent, delete=False) as pending:
-            pending.write(payload)
-        try:
-            Path(pending.name).replace(state)
-        finally:
-            Path(pending.name).unlink(missing_ok=True)
+        _write_json_atomic(state, install_payload)
+    if python is not None:
+        _write_json_atomic(game_root / ".sentient_mo2.json", {"python": str(python)})
 
 
 def launch_config(game_root: Path, mo2: dict | None) -> dict:
@@ -149,9 +156,9 @@ def launch_config(game_root: Path, mo2: dict | None) -> dict:
 def install(game_root: Path, audio: bool, ai: bool, log: oc.Log) -> str:
     if not (game_root / CFG["exe"]).is_file():
         raise RuntimeError("Select the folder that contains Oblivion.exe.")
-    python = oc.unpack_runtime(PACKAGE_ROOT, log)
+    python = oc.unpack_runtime(PACKAGE_ROOT, log) or oc.active_python(windowed=False)
     if python is None:
-        raise RuntimeError("Could not find Sentient's Python. Run Install Sentient.cmd from the extracted archive.")
+        raise RuntimeError("Could not find Python 3.10+. Install Python from python.org or use the GitHub One-Click bundle.")
     mo2 = oc.find_mo2(game_root, PACKAGE_ROOT)
     mo2_ini = virtual_ini(PACKAGE_ROOT, mo2)
     ini = mo2_ini or game_root / INI
@@ -167,14 +174,14 @@ def install(game_root: Path, audio: bool, ai: bool, log: oc.Log) -> str:
                 raise RuntimeError(f"{name} is missing. Deploy the complete mod before running setup.")
     update_python(ini, python)
     if audio:
-        log("Installing audio support into Sentient's Python...")
+        log("Installing audio support into Python...")
         oc.pip_install(python, ["numpy", "sounddevice"], log)
     if ai:
         log("Preparing the local AI model...")
         oc.install_ai(game_root, log, oblivion_ini=ini)
     for name in LAUNCH_FILES:
         copy_file(PACKAGE_ROOT / name, game_root / name)
-    save_install(game_root)
+    save_install(game_root, python)
     oc.play_shortcut(CFG, game_root)
     try:
         if oc.install_mo2_startup(game_root, PACKAGE_ROOT, log):
@@ -200,10 +207,10 @@ def play(log: oc.Log) -> str:
         raise RuntimeError("\n".join(problems))
     ini = virtual_ini(package_root, mo2) or game_root / INI
     if not ini.is_file():
-        raise RuntimeError("OblivionAIChat.ini was not found. Run Install Sentient.cmd again.")
-    python = oc.runtime_python()
+        raise RuntimeError("OblivionAIChat.ini was not found. Run Install Sentient.cmd or sentient_oblivion_setup.pyw again.")
+    python = oc.runtime_python(windowed=False) or oc.active_python(windowed=False)
     if python is None:
-        raise RuntimeError("Sentient's Python was not found. Run Install Sentient.cmd again.")
+        raise RuntimeError("Python was not found. Install Python 3.10+ or run Install Sentient.cmd again.")
     update_python(ini, python)
     log("Starting the AI model...")
     oc.ensure_ai_running(game_root, log, oblivion_ini=ini)

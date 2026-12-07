@@ -1,18 +1,24 @@
-Sentient Oblivion | Public release candidate
+Sentient Oblivion 1.0.0
 
-Sentient brings focused, open-mic and radiant NPC conversations to the
-original Oblivion. It includes save-linked NPC memory, a Memory Journal,
-and a local Control Panel with a live map.
+Living-world AI dialogue, open-mic + [O] voiced player roleplay, native FaceGen
+lip-sync, save-synced NPC memory, and a live 3D map for classic Oblivion 1.2.0416
+with OBSE/xOBSE.
 
+Highlights
+- Base-game-only support: requires only Oblivion.esm (Shivering Isles, Knights
+  of the Nine, and other DLCs are detected and integrated automatically when active).
 - Interrupt speech by starting a new turn or ending the conversation.
+- Hands-free open mic ([V]) and voiced player roleplay ([O]) with 3rd-person
+  lip-sync and calibrated close, mid, and shouted earshot perception.
+- True interior room line-of-sight gating (keeps conversations inside your room
+  rather than pulling NPCs across locked doors or walls).
+- Natural tavern and furniture staging: respects seated, sleeping, mounted, and
+  combat NPCs and turns heads smoothly without body-snap jitter.
+- Safe save serialization during NPC walk-overs and radiant conversations.
 - News can travel when an NPC who knows it moves between towns.
-- NPCs can remember conversations, follow up on tasks, and respond differently
-  as familiarity and trust change.
-- Say "Make a note: ..." to add an entry to the Memory Journal.
-- Ask a nearby NPC for directions or invite a nearby companion into a scene.
-- Ask a hunter, smith, or medic for a lesson and answer their exercise.
-- Optional gameplay actions let eligible encounters resolve a surrender,
-  permission to pass, or a toll based on your current funds.
+- Local Control Panel & Live 3D Map at http://127.0.0.1:17814, Memory Journal
+  ("Make a note: ..."), local directions, companion joining, skill lessons, and
+  optional allowlisted gameplay actions.
 
-Requires classic Oblivion 1.2.0416 and xOBSE. See the README in the archive
-for installation and optional voice requirements.
+Requires classic Oblivion 1.2.0416 and OBSE/xOBSE.
+Community & Support Discord: https://discord.gg/ahYdDkcdZ5

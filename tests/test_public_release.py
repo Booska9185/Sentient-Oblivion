@@ -11,6 +11,10 @@ from tools.build_public_release import build
 from tools.check_public_release import check_archive
 
 
+@unittest.skipUnless(
+    (Path(__file__).resolve().parents[1] / "plugin" / "build" / "OblivionAIChat.dll").is_file(),
+    "requires built plugin/build/OblivionAIChat.dll",
+)
 class PublicReleaseTests(unittest.TestCase):
     def test_built_archive_passes_its_own_nexus_gate(self) -> None:
         with tempfile.TemporaryDirectory(prefix="oblivion_release_gate_") as temp:
@@ -61,3 +65,4 @@ class PublicReleaseTests(unittest.TestCase):
 
             errors = check_archive(bad_archive)
             self.assertTrue(any("FOMOD folder source has no archived payload" in error for error in errors), errors)
+

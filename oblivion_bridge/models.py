@@ -314,6 +314,7 @@ class Actor:
     skills: dict[str, int] = field(default_factory=dict)
     player_detection: Detection = Detection()
     sees: dict[str, Detection] = field(default_factory=dict)
+    room_los: bool | None = None
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "Actor":
@@ -365,6 +366,7 @@ class Actor:
             skills=_skills_dict(raw.get("skills")),
             player_detection=Detection.from_dict(raw.get("player_detection")),
             sees=sees,
+            room_los=(_flag(raw.get("room_los")) if "room_los" in raw and raw.get("room_los") is not None else None),
         )
 
     @property

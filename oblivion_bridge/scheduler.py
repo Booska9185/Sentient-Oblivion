@@ -255,6 +255,8 @@ class RadiantScheduler:
             reasons.append("combat")
         if actor.sleeping:
             reasons.append("sleeping")
+        if world.cell.interior and actor.room_los is False and not actor.in_combat:
+            reasons.append("separate-room")
         if actor.talking:
             reasons.append("talking")
         if actor.travelling and not allow_travelling:

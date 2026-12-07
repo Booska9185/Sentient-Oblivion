@@ -1,39 +1,45 @@
-# Sentient Oblivion
+# Sentient Oblivion 1.0.0
 
-Sentient adds voiced NPC conversations and save-linked memory to **The Elder Scrolls IV: Oblivion**. Start a focused conversation, listen to NPCs talk among themselves, or use the local Control Panel to browse the live map and Memory Journal.
+Sentient adds living, voiced NPC conversations, `[O]` player voice & 3rd-person lip-sync, save-linked SQLite memory timelines, and a Live 3D Map & Control Panel to **The Elder Scrolls IV: Oblivion** (classic `1.2.0416` with `OBSE` / `xOBSE`).
+
+> **Base-game-only support:** `OblivionAIChat.esp` requires **only `Oblivion.esm`**. Shivering Isles, Knights of the Nine, and other DLCs/mods are automatically detected and integrated when installed.
 
 ## Install
 
-1. Install xOBSE for classic Oblivion 1.2.0416. Follow its launch instructions for your game edition and mod manager. [xOBSE installation guide](https://github.com/llde/xOBSE#installation)
-2. Get the One-Click ZIP from [GitHub Releases](https://github.com/Booska9185/Sentient-Oblivion/releases). Install it with Mod Organizer 2 or Vortex, or extract it to a new folder. Enable `OblivionAIChat.esp` in your load order.
-3. Run `Install Sentient.cmd` and select the directory containing `Oblivion.exe`. Use the Play Sentient Oblivion shortcut or your regular MO2 launch entry after setup. See `README_ONE_CLICK.txt` inside the archive for mod manager and manual install details.
+1. Install **OBSE / xOBSE** for classic Oblivion `1.2.0416` ([xOBSE installation guide](https://github.com/llde/xOBSE#installation)).
+2. Download either release ZIP from [GitHub Releases](https://github.com/Booska9185/Sentient-Oblivion/releases):
+   - **`Sentient Oblivion-1.0.0-One-Click.zip`** (Windows automated installer with private Python 3.12.10 runtime and automatic MO2 Startup setup) — install with Mod Organizer 2 or Vortex, or extract to a folder and run `Install Sentient.cmd`.
+   - **`Sentient Oblivion-1.0.0-Nexus.zip`** (clean FOMOD / MO2 / Vortex mod archive with no batch launchers or bundled runtime).
+3. Enable `OblivionAIChat.esp` in your load order and launch through your OBSE / xOBSE entry (or the `Play Sentient Oblivion` desktop shortcut).
 
-The One-Click installer includes Python 3.12.10. The default model runs locally through LM Studio on port 1234. Microphone transcription and generated voices use separately configured local Whisper and compatible voice-clone services. Generated speech also needs FFmpeg or LAME. If you choose a cloud model, conversations are sent to that provider.
+The default AI backend runs locally through LM Studio on port `1234` (`google/gemma-4-12b-qat`). Cloud providers (e.g. Gemini) are opt-in only. Microphone transcription (`http://127.0.0.1:8080/inference`) and generated NPC/player voices (`http://127.0.0.1:8021`) use separately configured local Whisper and voice-clone services alongside FFmpeg or LAME.
 
 | Control | Action |
 | --- | --- |
 | **K** | Start or end a focused conversation |
-| **V** | Toggle the open mic |
-| **L** | Toggle Listen In |
-| **O** | Describe the scene |
+| **V** | Toggle the hands-free open mic |
+| **L** | Toggle Listen In & radiant NPC conversations |
+| **O** | Speak an in-character line aloud as your player character |
 | **Y / N** | Accept or decline an NPC offer |
 
-Open the Control Panel at `http://127.0.0.1:17814`. You can enable gameplay actions there.
+Open the local Control Panel & Live 3D Map at `http://127.0.0.1:17814`. Gameplay actions can be enabled in the Control Panel.
+
+**Community & Support Discord:** https://discord.gg/ahYdDkcdZ5
 
 ## Build from source
 
-Use Python 3.11 or 3.12, the Visual Studio C++ v143 toolset with Win32 support, and the Windows SDK. Check out xOBSE under `tools/xOBSE`. The staged plugin build uses xOBSE commit `99930e168e73843f412dcd3fdfae8a04f4d3bbad`.
+Use Python 3.11 or 3.12, the Visual Studio C++ v143/v145 toolset with Win32 support, and the Windows SDK. Check out `xOBSE` under `tools/xOBSE` (commit `99930e168e73843f412dcd3fdfae8a04f4d3bbad`).
 
 ```powershell
 git clone --recurse-submodules https://github.com/llde/xOBSE.git tools/xOBSE
 git -C tools/xOBSE checkout 99930e168e73843f412dcd3fdfae8a04f4d3bbad
 git -C tools/xOBSE submodule update --init --recursive
 py -3.11 tools/build_oblivion_ai_esp.py
-msbuild plugin/OblivionAIChat.vcxproj /t:Build /p:Configuration=Release /p:Platform=Win32 /p:PlatformToolset=v143
-py -3.11 tools/build_public_release.py
-py -3.11 tools/check_public_release.py public-release/OblivionAIChat-1.0.0-rc.6-Nexus.zip
+msbuild plugin/OblivionAIChat.vcxproj /t:Build /p:Configuration=Release /p:Platform=Win32
+py -3.11 tools/build_public_release.py --version 1.0.0 --edition both
+py -3.11 tools/check_public_release.py "public-release/Sentient Oblivion-1.0.0-Nexus.zip"
 ```
 
-The installer source is in `installer/`. To rebuild the GitHub archive, put the published ZIP's inner `sentient-python-3.12.10.zip` in `installer/runtime/` and pass `--edition oneclick --installer-kit installer` to the release builder.
+Installer sources live in `installer/`. To rebuild the One-Click bundle, place `sentient-python-3.12.10.zip` in `installer/runtime/` and pass `--edition oneclick --installer-kit installer` to `tools/build_public_release.py`.
 
-Sentient builds its book cache from the player's installed game master. The repository includes the bridge, native plugin source, ESP generator, and curated and derived lore indexes.
+Sentient builds its book cache at runtime from the player's installed game masters. This repository contains the bridge, C++ OBSE plugin source, ESP generator, curated/derived metadata indexes, and unit tests.

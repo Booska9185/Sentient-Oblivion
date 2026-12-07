@@ -175,6 +175,7 @@ def _source_files() -> list[tuple[Path, str]]:
         (ROOT / "oblivion_bridge_server.py", "Data/oblivion_bridge_server.py"),
         (ROOT / "tools" / "oblivion_voice_service.py", "Data/tools/oblivion_voice_service.py"),
         (ROOT / "tools" / "oblivion_lip.py", "Data/tools/oblivion_lip.py"),
+        (ROOT / "notes" / "oblivion_ai_prompt.txt", "Data/notes/oblivion_ai_prompt.txt"),
         (ROOT / "plugin" / "build" / "OblivionAIChat.dll", "Data/OBSE/Plugins/OblivionAIChat.dll"),
         (ROOT / "plugin" / "build" / "OblivionAIChat.esp", "Data/OblivionAIChat.esp"),
         (ROOT / "plugin" / "build" / "OblivionAIChat.ini", "Data/OBSE/Plugins/OblivionAIChat.ini"),
@@ -227,7 +228,7 @@ def _public_source(source: Path, arcname: str) -> bytes:
 def build(version: str, output_dir: Path, *, oneclick: bool = False,
           installer_kit: Path = INSTALLER_KIT) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
-    filename = f"Sentient Oblivion-{version}-One-Click.zip" if oneclick else f"OblivionAIChat-{version}-Nexus.zip"
+    filename = f"Sentient Oblivion-{version}-One-Click.zip" if oneclick else f"Sentient Oblivion-{version}-Nexus.zip"
     archive = output_dir / filename
     source_files = _source_files()
     readme_name = "README_ONE_CLICK.txt" if oneclick else "README_NEXUS.txt"
@@ -236,8 +237,10 @@ def build(version: str, output_dir: Path, *, oneclick: bool = False,
     fomod = FOMOD
     if oneclick:
         flat_kit = (installer_kit / "Install Sentient.cmd").is_file()
-        source_files.extend((installer_kit / (name if flat_kit else source), name)
-                            for name, source in INSTALLER_FILES.items())
+        use_root = (installer_kit == INSTALLER_KIT)
+        for name, source in INSTALLER_FILES.items():
+            chosen = ROOT / name if (use_root and name != RUNTIME and (ROOT / name).is_file()) else installer_kit / (name if flat_kit else source)
+            source_files.append((chosen, name))
         document = ET.fromstring(FOMOD)
         files = document.find(".//files")
         ET.SubElement(files, "folder", source="runtime", destination="runtime", priority="0")
