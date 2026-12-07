@@ -1,0 +1,734 @@
+form_id,editor_id,subrecord_type,text
+0x00091D1A,SEHaskillSummonQuest,EDID,SEHaskillSummonQuest
+0x0008E55F,SEHillSuicides,EDID,SEHillSuicides
+0x0008C0E4,SE01Fin,EDID,SE01Fin
+0x00089888,SESacellum,EDID,SESacellum
+0x00089888,SESacellum,FULL,Sacellum Speeches
+0x00081DD5,SE46,EDID,SE46
+0x00081DD5,SE46,FULL,The Great Divide
+0x000807A4,SE39Fin,EDID,SE39Fin
+0x0007EC67,SE07Fin,EDID,SE07Fin
+0x000790CF,SE40,EDID,SE40
+0x000790CF,SE40,FULL,Falling Awake
+0x00078C6B,SEStartUp,EDID,SEStartUp
+0x00078513,SE45,EDID,SE45
+0x00078513,SE45,FULL,The Fork of Horripilation
+0x00078512,SE44,EDID,SE44
+0x00078512,SE44,FULL,The Coming Storm
+0x00073236,SE42,EDID,SE42
+0x00073236,SE42,FULL,Work is Never Done
+0x00071FE1,SE43,EDID,SE43
+0x00071FE1,SE43,FULL,Ushnar's Terror
+0x00071002,SEMiscQuestsFIN,EDID,SEMiscQuestsFIN
+0x0006D602,SE41,EDID,SE41
+0x0006D602,SE41,FULL,A Liquid Solution
+0x0006A7ED,SE03Fin,EDID,SE03Fin
+0x00066EBE,SE34,EDID,SE34
+0x00066EBE,SE34,FULL,To Help A Hero
+0x00062D30,SEObelisks,EDID,SEObelisks
+0x00061C51,SE36,EDID,SE36
+0x00061C51,SE36,FULL,Final Resting
+0x00060952,SENQDGeneric,EDID,SENQDGeneric
+0x0005E2B7,SE11FIN,EDID,SE11FIN
+0x0005E2B7,SE11FIN,FULL,SE11 Post-Quest
+0x0005E2B6,SE08FIN,EDID,SE08FIN
+0x0005E2B6,SE08FIN,FULL,SE08 Post-Quest
+0x0005DAAD,SEBed,EDID,SEBed
+0x0005DAAD,SEBed,FULL,SE Bed Rental
+0x0004BD1E,SE14Rez,EDID,SE14Rez
+0x0004A755,SE04Shell,EDID,SE04Shell
+0x0004A755,SE04Shell,FULL,Understanding Madness
+0x00046F66,SE09Misc,EDID,SE09Misc
+0x00046F66,SE09Misc,FULL,Holds infos for scripted experiment scene
+0x0004594C,SE04Fin,EDID,SE04Fin
+0x0004594C,SE04Fin,FULL,SE04 Post Quest
+0x00045764,SECrime,EDID,SECrime
+0x00045764,SECrime,FULL,SE Crime dialogue
+0x000452EA,SE37,EDID,SE37
+0x000452EA,SE37,FULL,Taxonomy of Obsession
+0x00044C44,SE35,EDID,SE35
+0x00044C44,SE35,FULL,Brithaur
+0x0004340C,SE38,EDID,SE38
+0x0004340C,SE38,FULL,The Museum of Oddities
+0x00042B9C,SE39,EDID,SE39
+0x00042B9C,SE39,FULL,Everything In Its Place
+0x0003BE84,SENQDWilderness,EDID,SENQDWilderness
+0x0003BE84,SENQDWilderness,FULL,SE Wilderness NQD
+0x0003B819,SE14,EDID,SE14
+0x0003B819,SE14,FULL,The Prince of Madness
+0x0001E986,SENQDDementia,EDID,SENQDDementia
+0x0001E986,SENQDDementia,FULL,SE Dementia NQD
+0x0001E985,SENQDMania,EDID,SENQDMania
+0x0001E985,SENQDMania,FULL,SE Mania NQD
+0x0001DA86,SE08Xed,EDID,SE08Xed
+0x00019D65,SE02Conv,EDID,SE02Conv
+0x00019516,SE06Battle,EDID,SE06Battle
+0x00019516,SE06Battle,FULL,Cylarne battle
+0x00018E8C,SE00,EDID,SE00
+0x00018E8C,SE00,FULL,SE main story general
+0x00017D0F,SE03A,EDID,SE03A
+0x00017D0F,SE03A,FULL,Baiting the Trap
+0x00015641,SE13,EDID,SE13
+0x00015641,SE13,FULL,The End of Order
+0x00015639,SE30,EDID,SE30
+0x00015639,SE30,FULL,The Antipodean Hammer
+0x00013A5D,SE05Conversations,EDID,SE05Conversations
+0x0001383C,SE12,EDID,SE12
+0x0001383C,SE12,FULL,The Roots of Madness
+0x00013643,SE11b,EDID,SE11b
+0x00013643,SE11b,FULL,The Trial of Reflection
+0x00013642,SE11a,EDID,SE11a
+0x00013642,SE11a,FULL,The Liturgy of Vision
+0x000135ED,SE07B,EDID,SE07B
+0x000135ED,SE07B,FULL,Ritual of Mania
+0x000135EC,SE07A,EDID,SE07A
+0x000135EC,SE07A,FULL,Ritual of Dementia
+0x000135EB,SE03,EDID,SE03
+0x000135EB,SE03,FULL,A Better Mousetrap
+0x000135B4,SE08,EDID,SE08
+0x000135B4,SE08,FULL,Retaking The Fringe
+0x000135B2,SE11,EDID,SE11
+0x000135B2,SE11,FULL,Symbols of Office
+0x00013564,SE09,EDID,SE09
+0x00013564,SE09,FULL,Rebuilding the Gatekeeper
+0x0001354B,SE10,EDID,SE10
+0x0001354B,SE10,FULL,The Helpless Army
+0x0001351B,SE05,EDID,SE05
+0x0001351B,SE05,FULL,The Lady of Paranoia
+0x000133BF,SE01Door,EDID,SE01Door
+0x000133BF,SE01Door,FULL,A Door in Niben Bay
+0x00012105,SE04,EDID,SE04
+0x00012105,SE04,FULL,Addiction
+0x00012100,SEConversations,EDID,SEConversations
+0x000120EA,SE07,EDID,SE07
+0x000120EA,SE07,FULL,Ritual of Accession
+0x000120E9,SE06,EDID,SE06
+0x000120E9,SE06,FULL,The Cold Flame of Agnon
+0x000120DA,SE32,EDID,SE32
+0x000120DA,SE32,FULL,Ghosts of Vitharn
+0x00011F9D,SE02,EDID,SE02
+0x00011F9D,SE02,FULL,Through the Fringe of Madness
+0x000CD300,lyndacarter,EDID,lyndacarter
+0x000CD300,lyndacarter,FULL,for mtv promo
+0x000CBD06,TGGrayCowlBlocker,EDID,TGGrayCowlBlocker
+0x000CBD06,TGGrayCowlBlocker,FULL,Gray Cowl Dialogue
+0x000C47C0,Tutorials,EDID,Tutorials
+0x000C452E,MS13Alt,EDID,MS13Alt
+0x000BF025,TG10BloodPrice,EDID,TG10BloodPrice
+0x000BF025,TG10BloodPrice,FULL,Blood Price
+0x000BF024,TG03BloodPrice,EDID,TG03BloodPrice
+0x000BF024,TG03BloodPrice,FULL,Blood Price
+0x000BF023,TG09BloodPrice,EDID,TG09BloodPrice
+0x000BF023,TG09BloodPrice,FULL,Blood Price
+0x000BF022,TG08BloodPrice,EDID,TG08BloodPrice
+0x000BF022,TG08BloodPrice,FULL,Blood Price
+0x000BF021,TG01BloodPrice,EDID,TG01BloodPrice
+0x000BF021,TG01BloodPrice,FULL,Blood Price
+0x000BF020,TG07BloodPrice,EDID,TG07BloodPrice
+0x000BF020,TG07BloodPrice,FULL,Blood Price
+0x000BF01F,TG02BloodPrice,EDID,TG02BloodPrice
+0x000BF01F,TG02BloodPrice,FULL,Blood Price
+0x000BF01E,TG06BloodPrice,EDID,TG06BloodPrice
+0x000BF01E,TG06BloodPrice,FULL,Blood Price
+0x000BF01D,TG05BloodPrice,EDID,TG05BloodPrice
+0x000BF01D,TG05BloodPrice,FULL,Blood Price
+0x000BF01C,TG04BloodPrice,EDID,TG04BloodPrice
+0x000BF01C,TG04BloodPrice,FULL,Blood Price
+0x00073A59,DASkullofCorruption,EDID,DASkullofCorruption
+0x000ADE3F,MQDragonArmor,EDID,MQDragonArmor
+0x000ADE3F,MQDragonArmor,FULL,Imperial Dragon Armor
+0x0007BAB9,DASanguineRoseQuest,EDID,DASanguineRoseQuest
+0x0006E2E0,FGD00PostQuest,EDID,FGD00PostQuest
+0x0006E2E0,FGD00PostQuest,FULL,FG PostQuest
+0x00069475,MageConvSystem,EDID,MageConvSystem
+0x00069475,MageConvSystem,FULL,Mages Conversation System
+0x00067DBC,BladesMartinConvSystem,EDID,BladesMartinConvSystem
+0x00067DBC,BladesMartinConvSystem,FULL,Martin's Conversations with the Blades
+0x00064461,TGQuestTalk,EDID,TGQuestTalk
+0x0006443B,NPCAdventurer,EDID,NPCAdventurer
+0x00062BB1,GenericWoodElf,EDID,GenericWoodElf
+0x00062BB0,GenericRedguard,EDID,GenericRedguard
+0x00062BAF,GenericOrc,EDID,GenericOrc
+0x00062BAE,GenericNord,EDID,GenericNord
+0x00062BAD,GenericKhajiit,EDID,GenericKhajiit
+0x00062BAC,GenericHighElf,EDID,GenericHighElf
+0x00062BAB,GenericDarkElf,EDID,GenericDarkElf
+0x00062BAA,GenericBreton,EDID,GenericBreton
+0x00062345,NQDUpperClass,EDID,NQDUpperClass
+0x000622F8,MQInfoGeneral,EDID,MQInfoGeneral
+0x000622F8,MQInfoGeneral,FULL,MQ info general (separate for priority)
+0x0018D800,BladesConvSystem,EDID,BladesConvSystem
+0x0018D800,BladesConvSystem,FULL,Blades Dynamic Conversations
+0x0018BCBB,NQDWilderness,EDID,NQDWilderness
+0x0018BCBB,NQDWilderness,FULL,NQD Wilderness
+0x0018BA3B,TrainingSpeechcraft,EDID,TrainingSpeechcraft
+0x0018BA3B,TrainingSpeechcraft,FULL,Speechcraft Training
+0x0018BA3A,TrainingSneak,EDID,TrainingSneak
+0x0018BA3A,TrainingSneak,FULL,Sneak Training
+0x0018BA39,TrainingSecurity,EDID,TrainingSecurity
+0x0018BA39,TrainingSecurity,FULL,Security Training
+0x0018BA38,TrainingRestoration,EDID,TrainingRestoration
+0x0018BA38,TrainingRestoration,FULL,Restoration Training
+0x0018BA37,TrainingMysticism,EDID,TrainingMysticism
+0x0018BA37,TrainingMysticism,FULL,Mysticism Training
+0x0018BA36,TrainingMercantile,EDID,TrainingMercantile
+0x0018BA36,TrainingMercantile,FULL,Mercantile Training
+0x0018BA35,TrainingLightArmor,EDID,TrainingLightArmor
+0x0018BA35,TrainingLightArmor,FULL,Light Armor Training
+0x0018BA34,TrainingIllusion,EDID,TrainingIllusion
+0x0018BA34,TrainingIllusion,FULL,Illusion Training
+0x0018BA33,TrainingHandtoHand,EDID,TrainingHandtoHand
+0x0018BA33,TrainingHandtoHand,FULL,Hand to Hand Training
+0x0018BA32,TrainingConjuration,EDID,TrainingConjuration
+0x0018BA32,TrainingConjuration,FULL,Conjuration Training
+0x0018BA31,TrainingBlunt,EDID,TrainingBlunt
+0x0018BA31,TrainingBlunt,FULL,Blunt Training
+0x0018BA30,TrainingBlock,EDID,TrainingBlock
+0x0018BA30,TrainingBlock,FULL,Block Training
+0x0018BA2F,TrainingBlade,EDID,TrainingBlade
+0x0018BA2F,TrainingBlade,FULL,Blade Training
+0x0018BA2E,TrainingAthletics,EDID,TrainingAthletics
+0x0018BA2E,TrainingAthletics,FULL,Athletics Training
+0x0018BA2D,TrainingArmorer,EDID,TrainingArmorer
+0x0018BA2D,TrainingArmorer,FULL,Armorer Training
+0x0018BA2C,TrainingAlteration,EDID,TrainingAlteration
+0x0018BA2C,TrainingAlteration,FULL,Alteration Training
+0x0018BA2B,TrainingAcrobatics,EDID,TrainingAcrobatics
+0x0018BA2B,TrainingAcrobatics,FULL,Acrobatics Training
+0x0018BA2A,TrainingAlchemy,EDID,TrainingAlchemy
+0x0018BA2A,TrainingAlchemy,FULL,Alchemy Training
+0x0018B2F9,TrainingHeavyArmor,EDID,TrainingHeavyArmor
+0x0018B2F9,TrainingHeavyArmor,FULL,Heavy Armor Training
+0x0018B197,TrainingDestruction,EDID,TrainingDestruction
+0x0018B197,TrainingDestruction,FULL,Destruction Training
+0x0018B11C,ImperialLegionDialogue,EDID,ImperialLegionDialogue
+0x00185FEF,SQ10,EDID,SQ10
+0x00185FEF,SQ10,FULL,When the Vow Breaks
+0x00185FEE,SQ09,EDID,SQ09
+0x00185FEE,SQ09,FULL,Go Fish
+0x00185FED,SQ08,EDID,SQ08
+0x00185FED,SQ08,FULL,A Venerable Vintage
+0x00185FEC,SQ07,EDID,SQ07
+0x00185FEC,SQ07,FULL,The Sunken One
+0x00185FEB,SQ06,EDID,SQ06
+0x00185FEB,SQ06,FULL,Bear Season
+0x00185FEA,SQ05,EDID,SQ05
+0x00185FEA,SQ05,FULL,The Gravefinder's Repose
+0x00185FE9,SQ04,EDID,SQ04
+0x00185FE9,SQ04,FULL,No Stone Unturned
+0x00185FE8,SQ03,EDID,SQ03
+0x00185FE8,SQ03,FULL,Revenge Served Cold
+0x00181C6B,SQ02,EDID,SQ02
+0x00181C6B,SQ02,FULL,Raid on Greyland
+0x00177A32,SQFIN,EDID,SQFIN
+0x00177A31,SQ01,EDID,SQ01
+0x00177A31,SQ01,FULL,The Potato Snatcher
+0x000E6ED1,MSFIN,EDID,MSFIN
+0x000E0C91,ArenaDialogue,EDID,ArenaDialogue
+0x000E0C91,ArenaDialogue,FULL,The Arena
+0x000B97DD,HouseServant,EDID,HouseServant
+0x000B97DD,HouseServant,FULL,Helping Hands
+0x000B6C0C,HouseSkingradQuest,EDID,HouseSkingradQuest
+0x000B6C0C,HouseSkingradQuest,FULL,The Rosethorn Cache
+0x0005C0F1,DAGeneric,EDID,DAGeneric
+0x0005C0F1,DAGeneric,FULL,Generic Daedric Quest Dialog
+0x000A78CE,MG19Alchemy,EDID,MG19Alchemy
+0x000A78CE,MG19Alchemy,FULL,Alchemy Acquisitions
+0x00097CA8,MS94,EDID,MS94
+0x00097CA8,MS94,FULL,Attack on Fort Sutch
+0x00095A68,MS93,EDID,MS93
+0x00095A68,MS93,FULL,The Ghost Ship of Anvil
+0x00091A8E,GenericArgonian,EDID,GenericArgonian
+0x00091A8E,GenericArgonian,FULL,Argonian Race Dialogue
+0x00091918,GenericImperial,EDID,GenericImperial
+0x00091918,GenericImperial,FULL,Imperial Race Based Dialogue
+0x000908C8,MS92FIN,EDID,MS92FIN
+0x000908C8,MS92FIN,FULL,MS92FIN
+0x00086750,GenericFodderCombat,EDID,GenericFodderCombat
+0x00086750,GenericFodderCombat,FULL,NPC Fodder combat dialogue
+0x000860BE,MS91FIN,EDID,MS91FIN
+0x000860BE,MS91FIN,FULL,MS91FIN
+0x0008596D,MS92,EDID,MS92
+0x0008596D,MS92,FULL,Knights of the White Stallion
+0x0008596C,MS91,EDID,MS91
+0x0008596C,MS91,FULL,Mazoga the Orc
+0x00085485,HouseImperialCity,EDID,HouseImperialCity
+0x00085485,HouseImperialCity,FULL,Buy a house in the Imperial City
+0x00085484,HouseSkingrad,EDID,HouseSkingrad
+0x00085484,HouseSkingrad,FULL,Buying a house in Skingrad
+0x00085483,HouseCheydinhal,EDID,HouseCheydinhal
+0x00085483,HouseCheydinhal,FULL,Buying a house in Cheydinhal
+0x00085482,HouseChorrol,EDID,HouseChorrol
+0x00085482,HouseChorrol,FULL,Buying a house in Chorrol
+0x00085481,HouseBruma,EDID,HouseBruma
+0x00085481,HouseBruma,FULL,Buying a house in Bruma
+0x00085480,HouseBravil,EDID,HouseBravil
+0x00085480,HouseBravil,FULL,Buying a house in Bravil
+0x0008547F,HouseLeyawiin,EDID,HouseLeyawiin
+0x0008547F,HouseLeyawiin,FULL,Buying a house in Leyawiin
+0x000844C6,NQDImperialCityNPC,EDID,NQDImperialCityNPC
+0x000844C6,NQDImperialCityNPC,FULL,NQDImperialCityNPC
+0x00053D7C,E3,EDID,E3
+0x00053D7C,E3,FULL,E3 Demo quest
+0x000474EC,FGInterimConversation,EDID,FGInterimConversation
+0x00035A95,MS43,EDID,MS43
+0x00035A95,MS43,FULL,Whom Gods Annoy
+0x0004E936,MS39,EDID,MS39
+0x0004E936,MS39,FULL,Seeking Your Roots
+0x0004CE5B,Horses,EDID,Horses
+0x0004CE4C,DarkVamp,EDID,DarkVamp
+0x0004CE4C,DarkVamp,FULL,Darkness Eternal
+0x00049969,NQDImperialCity,EDID,NQDImperialCity
+0x00049969,NQDImperialCity,FULL,NQDImperialCity
+0x0003E933,MS40,EDID,MS40
+0x0003E933,MS40,FULL,Vampire Cure
+0x0003E8FF,GenericDremora,EDID,GenericDremora
+0x0003E8FF,GenericDremora,FULL,Generic Dremora dialogue
+0x0003C168,TrainingMarksman,EDID,TrainingMarksman
+0x0003C168,TrainingMarksman,FULL,Marksman Training
+0x00020088,TestVoiceBudget,EDID,TestVoiceBudget
+0x00020088,TestVoiceBudget,FULL,Export this quest to see race/sex for each city
+0x0003D7B0,ArenaICGrandChampion,EDID,ArenaICGrandChampion
+0x0003D7B0,ArenaICGrandChampion,FULL,Arena Grand Champion Match Control Script
+0x0003B665,NQDAnvilNPC,EDID,NQDAnvilNPC
+0x0003B665,NQDAnvilNPC,FULL,NQD Anvil NPC
+0x0003B664,NQDAnvil,EDID,NQDAnvil
+0x0003B664,NQDAnvil,FULL,NQD Anvil
+0x0003B3F8,NQDBravilNPC,EDID,NQDBravilNPC
+0x0003B3F8,NQDBravilNPC,FULL,NQDBravil NPC
+0x0003B3F7,NQDBravil,EDID,NQDBravil
+0x0003B3F7,NQDBravil,FULL,NQDBravil
+0x0003B3F5,NQDBrumaNPC,EDID,NQDBrumaNPC
+0x0003B3F5,NQDBrumaNPC,FULL,NQD Bruma NPC
+0x0003B3F4,NQDBruma,EDID,NQDBruma
+0x0003B3F4,NQDBruma,FULL,NQD Bruma
+0x0003B3F3,NQDLeyawiinNPC,EDID,NQDLeyawiinNPC
+0x0003B3F3,NQDLeyawiinNPC,FULL,NQDLeyawiin NPC
+0x0003B3F2,NQDKvatchNPC,EDID,NQDKvatchNPC
+0x0003B3F2,NQDKvatchNPC,FULL,NQD Kvatch NPC
+0x0003B3F1,NQDCheydinhalNPC,EDID,NQDCheydinhalNPC
+0x0003B3F1,NQDCheydinhalNPC,FULL,NQD Cheydinhal NPC
+0x0003AF05,MS04,EDID,MS04
+0x0003AF05,MS04,FULL,The Siren's Deception
+0x0003AB56,BedRental,EDID,BedRental
+0x0003AB56,BedRental,FULL,Bed Rental
+0x00038ED6,MS52,EDID,MS52
+0x00038ED6,MS52,FULL,Origin of the Gray Prince
+0x00037CE1,ArenaIC,EDID,ArenaIC
+0x00037CE1,ArenaIC,FULL,The Imperial City Arena
+0x0003FD3F,TGDirections,EDID,TGDirections
+0x0003FD3F,TGDirections,FULL,Directions from Beggars
+0x00035CA8,MS26,EDID,MS26
+0x00035CA8,MS26,FULL,Imperial Corruption
+0x0003405C,DarkConvSystem,EDID,DarkConvSystem
+0x0003405C,DarkConvSystem,FULL,Dark Brotherhood Dynamic Conversations
+0x00033E93,MS06,EDID,MS06
+0x00033E93,MS06,FULL,The Forlorn Watchman
+0x000337A0,FGGeneric,EDID,FGGeneric
+0x000337A0,FGGeneric,FULL,FG Dialogue said to Player
+0x000336FA,MGNecroAnchorites,EDID,MGNecroAnchorites
+0x000336FA,MGNecroAnchorites,FULL,Necromancer Anchorites
+0x00032E05,MSMisc,EDID,MSMisc
+0x00032E05,MSMisc,FULL,Misc Quest Starter
+0x00031B77,MS13,EDID,MS13
+0x00031B77,MS13,FULL,The Wayward Knight
+0x00025E27,FG00Expulsion,EDID,FG00Expulsion
+0x00025E27,FG00Expulsion,FULL,Expelled from the Fighters Guild
+0x00016718,MS29,EDID,MS29
+0x00016718,MS29,FULL,Unfriendly Competition
+0x00026DE4,DarkExile3,EDID,DarkExile3
+0x00026DE4,DarkExile3,FULL,Eternal Exile
+0x00026DE3,DarkExileControl,EDID,DarkExileControl
+0x00026DE3,DarkExileControl,FULL,Dark Exile Control Script
+0x00026DE1,DarkExile2,EDID,DarkExile2
+0x00026DE1,DarkExile2,FULL,Another Dark Exile
+0x00026DE0,DarkExile,EDID,DarkExile
+0x00026DE0,DarkExile,FULL,A Dark Exile
+0x00026D72,DAWabbajack,EDID,DAWabbajack
+0x00026D72,DAWabbajack,FULL,Wabbajack quest
+0x00026AD4,DAConversations,EDID,DAConversations
+0x00025032,MGExpulsion02,EDID,MGExpulsion02
+0x00025032,MGExpulsion02,FULL,Mages Guild Second Suspension
+0x00022E92,MGExpulsion01,EDID,MGExpulsion01
+0x00022E92,MGExpulsion01,FULL,Mages Guild Suspension
+0x00022E5A,MS37,EDID,MS37
+0x00022E5A,MS37,FULL,Tears of the Savior
+0x00022D43,ArenaDisqualification,EDID,ArenaDisqualification
+0x00022D43,ArenaDisqualification,FULL,Arena Disqualification Control Script
+0x00022BDC,Mg09Test,EDID,Mg09Test
+0x00022BDC,Mg09Test,FULL,Test
+0x0001F87B,MQConversations,EDID,MQConversations
+0x0001F87B,MQConversations,FULL,Main quest scripted conversations
+0x0001F426,MS08,EDID,MS08
+0x0001F426,MS08,FULL,Caught in the Hunt
+0x0001EE46,TGStolenGoods,EDID,TGStolenGoods
+0x0001EE46,TGStolenGoods,FULL,Independent Thievery
+0x0001E868,TGExpelled,EDID,TGExpelled
+0x0001E868,TGExpelled,FULL,Cast out of the Thieves Guild
+0x0001E730,MQ14,EDID,MQ14
+0x0001E730,MQ14,FULL,Great Gate
+0x0001E72F,MQ13,EDID,MQ13
+0x0001E72F,MQ13,FULL,Defense of Bruma
+0x0001E72E,MQ12,EDID,MQ12
+0x0001E72E,MQ12,FULL,Miscarcand
+0x0001E72D,MQ11,EDID,MQ11
+0x0001E72D,MQ11,FULL,Allies for Bruma
+0x0001E72C,MQ10,EDID,MQ10
+0x0001E72C,MQ10,FULL,Bruma Gate
+0x0001E72B,MQ09,EDID,MQ09
+0x0001E72B,MQ09,FULL,Blood of the Divines
+0x0001E72A,MQ08,EDID,MQ08
+0x0001E72A,MQ08,FULL,Blood of the Daedra
+0x0001E729,MQ07,EDID,MQ07
+0x0001E729,MQ07,FULL,Spies
+0x0001E728,MQ06,EDID,MQ06
+0x0001E728,MQ06,FULL,Dagon Shrine
+0x0001E727,MQ05,EDID,MQ05
+0x0001E727,MQ05,FULL,The Path of Dawn
+0x0001E726,MQ04,EDID,MQ04
+0x0001E726,MQ04,FULL,Weynon Priory
+0x0001E725,MQ03,EDID,MQ03
+0x0001E725,MQ03,FULL,Find the Heir
+0x0001E724,MQ02,EDID,MQ02
+0x0001E724,MQ02,FULL,Deliver the Amulet
+0x0001E723,MQ01,EDID,MQ01
+0x0001E723,MQ01,FULL,Tutorial
+0x0001E722,MQ00,EDID,MQ00
+0x0001E722,MQ00,FULL,Main Quest general
+0x0001E691,ArenaSpectatorCombatant,EDID,ArenaSpectatorCombatant
+0x0001E691,ArenaSpectatorCombatant,FULL,Arena Combatants Control Script
+0x0001E642,ArenaAggression,EDID,ArenaAggression
+0x0001E642,ArenaAggression,FULL,Arena Aggression Control Script
+0x0001E641,ArenaAnnouncer,EDID,ArenaAnnouncer
+0x0001E641,ArenaAnnouncer,FULL,Arena Announcer Speech
+0x0001D21C,MS23,EDID,MS23
+0x0001D21C,MS23,FULL,Order of the Virtuous Blood
+0x00017839,MS11,EDID,MS11
+0x00017839,MS11,FULL,A Brotherhood Betrayed
+0x00017838,MS10,EDID,MS10
+0x00017838,MS10,FULL,Corruption and Conscience
+0x00017837,MS09,EDID,MS09
+0x00017837,MS09,FULL,Two Sides of the Coin
+0x00017835,MS12,EDID,MS12
+0x00017835,MS12,FULL,Lifting the Vale
+0x00017606,MS14,EDID,MS14
+0x00017606,MS14,FULL,A Brush with Death
+0x000165E6,TGInfo,EDID,TGInfo
+0x000165E6,TGInfo,FULL,Thieves Guild Rules & Information
+0x00015DBB,NQDBeggars,EDID,NQDBeggars
+0x00015DBB,NQDBeggars,FULL,Beggars
+0x000146B0,DAMolagBal,EDID,DAMolagBal
+0x000146B0,DAMolagBal,FULL,Molag Bal
+0x000146AF,DAHermaeusMora,EDID,DAHermaeusMora
+0x000146AF,DAHermaeusMora,FULL,Hermaeus Mora
+0x000146AE,DAVaermina,EDID,DAVaermina
+0x000146AE,DAVaermina,FULL,Vaermina
+0x000146AD,DASheogorath,EDID,DASheogorath
+0x000146AD,DASheogorath,FULL,Sheogorath
+0x000146AC,DASanguine,EDID,DASanguine
+0x000146AC,DASanguine,FULL,Sanguine
+0x000146AB,DAPeryite,EDID,DAPeryite
+0x000146AB,DAPeryite,FULL,Peryite
+0x000146AA,DANocturnal,EDID,DANocturnal
+0x000146AA,DANocturnal,FULL,Nocturnal
+0x000146A9,DANamira,EDID,DANamira
+0x000146A9,DANamira,FULL,Namira
+0x000146A8,DAMeridia,EDID,DAMeridia
+0x000146A8,DAMeridia,FULL,Meridia
+0x000146A7,DAMephala,EDID,DAMephala
+0x000146A7,DAMephala,FULL,Mephala
+0x000146A6,DAMalacath,EDID,DAMalacath
+0x000146A6,DAMalacath,FULL,Malacath
+0x000146A5,DAHircine,EDID,DAHircine
+0x000146A5,DAHircine,FULL,Hircine
+0x000146A4,DAClavicusVile,EDID,DAClavicusVile
+0x000146A4,DAClavicusVile,FULL,Clavicus Vile
+0x000146A3,DABoethia,EDID,DABoethia
+0x000146A3,DABoethia,FULL,Boethia
+0x000146A2,DAAzura,EDID,DAAzura
+0x000146A2,DAAzura,FULL,Azura
+0x0000C20B,MQ15,EDID,MQ15
+0x0000C20B,MQ15,FULL,Paradise
+0x0000C1B8,MS31,EDID,MS31
+0x0000C1B8,MS31,FULL,An Unexpected Voyage
+0x0000C03C,MG18KingofWorms,EDID,MG18KingofWorms
+0x0000C03C,MG18KingofWorms,FULL,Confront the King
+0x0000C03B,MG17Ambush,EDID,MG17Ambush
+0x0000C03B,MG17Ambush,FULL,Ambush
+0x0000C03A,MG16Amulet,EDID,MG16Amulet
+0x0000C03A,MG16Amulet,FULL,The Necromancer's Amulet
+0x0000C039,MG15Helm,EDID,MG15Helm
+0x0000C039,MG15Helm,FULL,The Bloodworm Helm
+0x00003961,MG14Plot,EDID,MG14Plot
+0x00003961,MG14Plot,FULL,A Plot Revealed
+0x00003960,MG13Information,EDID,MG13Information
+0x00003960,MG13Information,FULL,Information at a Price
+0x0000395F,MG12Gate,EDID,MG12Gate
+0x0000395F,MG12Gate,FULL,Liberation or Apprehension?
+0x00002E60,FGC03Flagon,EDID,FGC03Flagon
+0x00002E60,FGC03Flagon,FULL,Newheim's Flagon
+0x0003636F,MS02,EDID,MS02
+0x0003636F,MS02,FULL,Where Spirits Have Lease
+0x00036338,TG11Heist,EDID,TG11Heist
+0x00036338,TG11Heist,FULL,The Ultimate Heist
+0x00036337,TG10Boots,EDID,TG10Boots
+0x00036337,TG10Boots,FULL,Boots of Springheel Jak
+0x00036336,TG09Arrow,EDID,TG09Arrow
+0x00036336,TG09Arrow,FULL,Arrow of Extrication
+0x00036335,TG08Blind,EDID,TG08Blind
+0x00036335,TG08Blind,FULL,Turning a Blind Eye
+0x00036334,TG07Lex,EDID,TG07Lex
+0x00036334,TG07Lex,FULL,Taking Care of Lex
+0x00036333,TG06Atonement,EDID,TG06Atonement
+0x00036333,TG06Atonement,FULL,Lost Histories
+0x00036332,TG05Misdirection,EDID,TG05Misdirection
+0x00036332,TG05Misdirection,FULL,Misdirection
+0x00036300,MG11NecroMoon,EDID,MG11NecroMoon
+0x00036300,MG11NecroMoon,FULL,Necromancer's Moon
+0x00035F28,MG10Vahtacen,EDID,MG10Vahtacen
+0x00035F28,MG10Vahtacen,FULL,Vahtacen's Secret
+0x00035DE0,TG04Mistake,EDID,TG04Mistake
+0x00035DE0,TG04Mistake,FULL,Ahdarji's Heirloom
+0x0003571B,FGC10Swamp,EDID,FGC10Swamp
+0x0003571B,FGC10Swamp,FULL,Mystery at Harlun's Watch
+0x0003571A,FGC09Ogres,EDID,FGC09Ogres
+0x0003571A,FGC09Ogres,FULL,The Noble's Daughter
+0x00035719,FGC08Prison,EDID,FGC08Prison
+0x00035719,FGC08Prison,FULL,The Fugitives
+0x00035718,FGC07Heirloom,EDID,FGC07Heirloom
+0x00035718,FGC07Heirloom,FULL,Amelion's Debt
+0x00035717,FGC05Stone,EDID,FGC05Stone
+0x00035717,FGC05Stone,FULL,The Stone of St. Alessia
+0x00035716,FGC04Scholar,EDID,FGC04Scholar
+0x00035716,FGC04Scholar,FULL,The Wandering Scholar
+0x00035715,FGC03Thieves,EDID,FGC03Thieves
+0x00035715,FGC03Thieves,FULL,Den of Thieves
+0x00035714,FGC02Protect,EDID,FGC02Protect
+0x00035714,FGC02Protect,FULL,The Unfortunate Shopkeeper
+0x00035713,FGC01Rats,EDID,FGC01Rats
+0x00035713,FGC01Rats,FULL,A Rat Problem
+0x000356CA,FGD09Hist,EDID,FGD09Hist
+0x000356CA,FGD09Hist,FULL,The Hist
+0x000356C9,FGD08Infiltration,EDID,FGD08Infiltration
+0x000356C9,FGD08Infiltration,FULL,Infiltration
+0x000356C8,FGD07Kidnap,EDID,FGD07Kidnap
+0x000356C8,FGD07Kidnap,FULL,Information Gathering
+0x0003564F,MG09Motives,EDID,MG09Motives
+0x0003564F,MG09Motives,FULL,Ulterior Motives
+0x000355E1,TG01BestThief,EDID,TG01BestThief
+0x000355E1,TG01BestThief,FULL,May the Best Thief Win
+0x000355DF,TG00FindThievesGuild,EDID,TG00FindThievesGuild
+0x000355DF,TG00FindThievesGuild,FULL,Finding the Thieves Guild
+0x00035589,MSShadowscale,EDID,MSShadowscale
+0x00035589,MSShadowscale,FULL,The Renegade Shadowscale
+0x00034EA2,TG03Elven,EDID,TG03Elven
+0x00034EA2,TG03Elven,FULL,The Elven Maiden
+0x00034E14,MG08MagesStaff,EDID,MG08MagesStaff
+0x00034E14,MG08MagesStaff,FULL,A Mage's Staff
+0x0003486D,TG02taxes,EDID,TG02taxes
+0x0003486D,TG02taxes,FULL,Untaxing the Poor
+0x00033957,NQDLeyawiin,EDID,NQDLeyawiin
+0x00033957,NQDLeyawiin,FULL,NQDLeyawiin
+0x0002D93C,MG07Leyawiin,EDID,MG07Leyawiin
+0x0002D93C,MG07Leyawiin,FULL,Leyawiin Recommendation
+0x0003151E,MS51,EDID,MS51
+0x0003151E,MS51,FULL,Canvas the Castle
+0x0003155C,MS46FIN,EDID,MS46FIN
+0x0003155C,MS46FIN,FULL,MS46 FIN
+0x0002D8C4,GoblinWarsQuest,EDID,GoblinWarsQuest
+0x0002D8C4,GoblinWarsQuest,FULL,Gobin Wars quest
+0x0002CBC8,MG06Bruma,EDID,MG06Bruma
+0x0002CBC8,MG06Bruma,FULL,Bruma Recommendation
+0x00007BF2,Dark10SpecialWizard,EDID,Dark10SpecialWizard
+0x00007BF2,Dark10SpecialWizard,FULL,Affairs of a Wizard
+0x00007B2E,MS46,EDID,MS46
+0x00007B2E,MS46,FULL,Goblin Trouble
+0x00030203,Dark10SanctuaryFIN,EDID,Dark10SanctuaryFIN
+0x00030203,Dark10SanctuaryFIN,FULL,The Dead Drop
+0x00030142,MS47FIN,EDID,MS47FIN
+0x00030142,MS47FIN,FULL,MS47 FIN
+0x00030064,Dark19Whispers,EDID,Dark19Whispers
+0x00030064,Dark19Whispers,FULL,Whispers of Death
+0x00030062,Dark18Mother,EDID,Dark18Mother
+0x00030062,Dark18Mother,FULL,Honor Thy Mother
+0x00030060,Dark17Following,EDID,Dark17Following
+0x00030060,Dark17Following,FULL,Following a Lead
+0x0003005F,Dark11Kin,EDID,Dark11Kin
+0x0003005F,Dark11Kin,FULL,Next of Kin
+0x0002FF26,Dark16Kiss,EDID,Dark16Kiss
+0x0002FF26,Dark16Kiss,FULL,A Kiss Before Dying
+0x0002FF24,Dark15Coldest,EDID,Dark15Coldest
+0x0002FF24,Dark15Coldest,FULL,The Coldest Sleep
+0x0002FF22,Dark14Honor,EDID,Dark14Honor
+0x0002FF22,Dark14Honor,FULL,A Matter of Honor
+0x0002FF20,Dark13Justice,EDID,Dark13Justice
+0x0002FF20,Dark13Justice,FULL,Final Justice
+0x0002FF1E,Dark12Harem,EDID,Dark12Harem
+0x0002FF1E,Dark12Harem,FULL,Broken Vows
+0x0002FF1C,Dark10Sanctuary,EDID,Dark10Sanctuary
+0x0002FF1C,Dark10Sanctuary,FULL,The Purification
+0x0002F86B,MS47,EDID,MS47
+0x0002F86B,MS47,FULL,Zero Visibility
+0x0002D32B,MG04Restore,EDID,MG04Restore
+0x0002D32B,MG04Restore,FULL,Anvil Recommendation
+0x0002D2DE,MG00General,EDID,MG00General
+0x0002D2DE,MG00General,FULL,Mages Guild Non-Quest Dialogue and Conv
+0x0002F29C,DarkConversations,EDID,DarkConversations
+0x0002F29C,DarkConversations,FULL,Dark Brotherhood Scripted Conversations
+0x0002E5BE,MS27,EDID,MS27
+0x0002E5BE,MS27,FULL,Secrets of the Ayleids
+0x0002D936,MG03Illusion,EDID,MG03Illusion
+0x0002D936,MG03Illusion,FULL,Bravil Recommendation
+0x0002D8FD,MGConversation,EDID,MGConversation
+0x0002D8FD,MGConversation,FULL,Mages Guild Quest Conversations
+0x0002D6F5,NQDKvatch,EDID,NQDKvatch
+0x0002D6F5,NQDKvatch,FULL,NQDKvatch
+0x0002D410,MG02Alter,EDID,MG02Alter
+0x0002D410,MG02Alter,FULL,Cheydinhal Recommendation
+0x0002D71C,FGD06DeadViranus,EDID,FGD06DeadViranus
+0x0002D71C,FGD06DeadViranus,FULL,Trolls of Forsaken Mine
+0x0002D71B,FGD05Oreyn,EDID,FGD05Oreyn
+0x0002D71B,FGD05Oreyn,FULL,Azani Blackheart
+0x0002D71A,FGD04Defector,EDID,FGD04Defector
+0x0002D71A,FGD04Defector,FULL,More Unfinished Business
+0x0002D28B,MG01Destruct,EDID,MG01Destruct
+0x0002D28B,MG01Destruct,FULL,Skingrad Recommendation
+0x0002D154,FGD03Viranus,EDID,FGD03Viranus
+0x0002D154,FGD03Viranus,FULL,The Master's Son
+0x0002CD10,MG00Join,EDID,MG00Join
+0x0002CD10,MG00Join,FULL,Join the Mages Guild
+0x0002CA50,MS05,EDID,MS05
+0x0002CA50,MS05,FULL,"Through A Nightmare, Darkly"
+0x0002C81B,MS22Fin,EDID,MS22Fin
+0x0002C81B,MS22Fin,FULL,MS22 FIN
+0x0002AE33,SleepingTalk,EDID,SleepingTalk
+0x0002AE32,FGConversations,EDID,FGConversations
+0x00028C72,MS49,EDID,MS49
+0x00028C72,MS49,FULL,The Battle for Castle Kvatch
+0x00028A34,EmfridDEMO,EDID,EmfridDEMO
+0x00028A34,EmfridDEMO,FULL,EmfridDEMO
+0x00028278,ArenaSpectator,EDID,ArenaSpectator
+0x00028278,ArenaSpectator,FULL,Arena Spectators
+0x0002BA46,MS16B,EDID,MS16B
+0x0002BA46,MS16B,FULL,Sins of the Father
+0x0002B8DB,MS16A,EDID,MS16A
+0x0002B8DB,MS16A,FULL,Legacy Lost
+0x0002B7F0,NQDSkingradNPC,EDID,NQDSkingradNPC
+0x0002B7F0,NQDSkingradNPC,FULL,NQD Skingrad NPC
+0x0002B7EC,NQDChorrolNPC,EDID,NQDChorrolNPC
+0x0002B7EC,NQDChorrolNPC,FULL,NQD Chorrol NPC
+0x0002B7EB,NQDGuard,EDID,NQDGuard
+0x0002B7EB,NQDGuard,FULL,NQD Guard
+0x0002B46D,MarkNDeleteMe,EDID,MarkNDeleteMe
+0x0002B19E,MS22,EDID,MS22
+0x0002B19E,MS22,FULL,Nothing You Can Possess
+0x0002AB4A,MS21,EDID,MS21
+0x0002AB4A,MS21,FULL,The Collector
+0x0002997E,MS38FIN,EDID,MS38FIN
+0x0002A86B,DispositionBlockers,EDID,DispositionBlockers
+0x0002580C,GenericCurrentEvents,EDID,GenericCurrentEvents
+0x0002580C,GenericCurrentEvents,FULL,Generic Current Events
+0x00025802,GenericLore,EDID,GenericLore
+0x00025802,GenericLore,FULL,Generic Lore
+0x0001DBA2,MSConversations,EDID,MSConversations
+0x0001DBA2,MSConversations,FULL,Misc Quest Conversations
+0x00000925,NQDSkingrad,EDID,NQDSkingrad
+0x00000925,NQDSkingrad,FULL,NQD Skingrad
+0x00028D83,MS38,EDID,MS38
+0x00028D83,MS38,FULL,Paranoia
+0x00028C05,MG05A,EDID,MG05A
+0x00028C05,MG05A,FULL,"Fingers of the Mountain, Part II"
+0x00028B8B,NQDHackdirt,EDID,NQDHackdirt
+0x00028B8B,NQDHackdirt,FULL,NQD Hackdirt
+0x0002A69D,MQEndgame,EDID,MQEndgame
+0x0002A69D,MQEndgame,FULL,Main Quest Finished
+0x0002A38F,MQ16,EDID,MQ16
+0x0002A38F,MQ16,FULL,Light the Dragonfires
+0x0002991F,Arena,EDID,Arena
+0x0002991F,Arena,FULL,The Arena
+0x00028747,MS45FIN,EDID,MS45FIN
+0x000281B1,TestQA,EDID,TestQA
+0x000281B1,TestQA,FULL,this is for QA testing
+0x00027FA7,TestToddQuest,EDID,TestToddQuest
+0x00027FA7,TestToddQuest,FULL,Todd's Test Adventure
+0x00027F8E,FGC06Courier,EDID,FGC06Courier
+0x00027F8E,FGC06Courier,FULL,The Desolate Mine
+0x00027F96,Crime,EDID,Crime
+0x00027F96,Crime,FULL,Player being arrested or trespassing
+0x00027815,MS45,EDID,MS45
+0x00027815,MS45,FULL,A Shadow Over Hackdirt
+0x0002466E,Charactergen,EDID,Charactergen
+0x00024619,MarkTestCase,EDID,MarkTestCase
+0x00024619,MarkTestCase,FULL,Dialogue Test
+0x00010602,Generic,EDID,Generic
+0x00010602,Generic,FULL,Quest and Location Independent Dialogue
+0x000255DF,StartupQuest,EDID,StartupQuest
+0x000253C2,Dark09RetirementFIN,EDID,Dark09RetirementFIN
+0x000253C2,Dark09RetirementFIN,FULL,Of Secret And Shadow
+0x000253C1,Dark09Retirement,EDID,Dark09Retirement
+0x000253C1,Dark09Retirement,FULL,Permanent Retirement
+0x000253C0,Dark08WhodunitFIN,EDID,Dark08WhodunitFIN
+0x000253C0,Dark08WhodunitFIN,FULL,The Assassin's Gambit
+0x000253BF,Dark08Whodunit,EDID,Dark08Whodunit
+0x000253BF,Dark08Whodunit,FULL,Whodunit?
+0x000253BE,Dark07MedicineFIN,EDID,Dark07MedicineFIN
+0x000253BE,Dark07MedicineFIN,FULL,The Night Mother's Child
+0x000253BD,Dark07Medicine,EDID,Dark07Medicine
+0x000253BD,Dark07Medicine,FULL,Bad Medicine
+0x000253BC,Dark06WandererFIN,EDID,Dark06WandererFIN
+0x000253BC,Dark06WandererFIN,FULL,Enter the Eliminator
+0x000253BB,Dark06Wanderer,EDID,Dark06Wanderer
+0x000253BB,Dark06Wanderer,FULL,The Lonely Wanderer
+0x000253BA,Dark05AssassinatedFIN,EDID,Dark05AssassinatedFIN
+0x000253BA,Dark05AssassinatedFIN,FULL,My Brother's Keeper
+0x000253B9,Dark05Assassinated,EDID,Dark05Assassinated
+0x000253B9,Dark05Assassinated,FULL,The Assassinated Man
+0x0002529D,Dark03AccidentsPost,EDID,Dark03AccidentsPost
+0x0002529D,Dark03AccidentsPost,FULL,Dark03Accidents Post Quest Dialogue
+0x0002521A,Disease,EDID,Disease
+0x0002521A,Disease,FULL,Hellos to player when diseased
+0x000251E6,Dark00GeneralNPC,EDID,Dark00GeneralNPC
+0x000251E6,Dark00GeneralNPC,FULL,Dark Brotherhood Quest NPC Dialogue
+0x000251E5,Dark01KnifePost,EDID,Dark01KnifePost
+0x000251E5,Dark01KnifePost,FULL,Dark01Knife Post Quest Dialogue
+0x00023FE8,NQDCheydinhal,EDID,NQDCheydinhal
+0x00023FE8,NQDCheydinhal,FULL,NQD Cheydinhal
+0x000242BF,MG05FIN,EDID,MG05FIN
+0x000242BD,MS17FIN,EDID,MS17FIN
+0x0002429C,FGD02DandD,EDID,FGD02DandD
+0x0002429C,FGD02DandD,FULL,Drunk and Disorderly
+0x00024299,Vampire,EDID,Vampire
+0x00024299,Vampire,FULL,what NPCs say to you when you are vampire
+0x00024298,FGD00JoinFG,EDID,FGD00JoinFG
+0x00024298,FGD00JoinFG,FULL,Join the Fighters Guild
+0x00024297,FGD01Default,EDID,FGD01Default
+0x00024297,FGD01Default,FULL,Unfinished Business
+0x00023DD7,Dark04ExecutionFIN,EDID,Dark04ExecutionFIN
+0x00023DD7,Dark04ExecutionFIN,FULL,To Serve Sithis
+0x000239E1,Dark04Execution,EDID,Dark04Execution
+0x000239E1,Dark04Execution,FULL,Scheduled for Execution
+0x000232D4,Dark03AccidentsFIN,EDID,Dark03AccidentsFIN
+0x000232D4,Dark03AccidentsFIN,FULL,No Rest for the Wicked
+0x000232D1,Dark03Accidents,EDID,Dark03Accidents
+0x000232D1,Dark03Accidents,FULL,Accidents Happen
+0x000232D0,Dark02WateryFIN,EDID,Dark02WateryFIN
+0x000232D0,Dark02WateryFIN,FULL,Blood of the Damned
+0x000232CF,Dark02Watery,EDID,Dark02Watery
+0x000232CF,Dark02Watery,FULL,A Watery Grave
+0x00023E85,MS16,EDID,MS16
+0x00023E85,MS16,FULL,Separated at Birth
+0x00023DD9,Dark00General,EDID,Dark00General
+0x00023DD9,Dark00General,FULL,The Dark Brotherhood
+0x00023DD6,Dark01KnifeFIN,EDID,Dark01KnifeFIN
+0x00023DD6,Dark01KnifeFIN,FULL,Welcome to the Family
+0x000224EB,Dark01Knife,EDID,Dark01Knife
+0x000224EB,Dark01Knife,FULL,A Knife in the Dark
+0x000224E1,MG05Fingers,EDID,MG05Fingers
+0x000224E1,MG05Fingers,FULL,Fingers of the Mountain
+0x000224D8,MS48,EDID,MS48
+0x000224D8,MS48,FULL,Breaking the Siege of Kvatch
+0x000224CF,MS17,EDID,MS17
+0x000224C7,MS18,EDID,MS18
+0x000224C7,MS18,FULL,The Killing Field
+0x000223B4,NQDChorrol,EDID,NQDChorrol
+0x000223B4,NQDChorrol,FULL,NQD Chorrol

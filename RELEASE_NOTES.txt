@@ -1,0 +1,18 @@
+Sentient Oblivion | Public release candidate
+
+Sentient brings focused, open-mic and radiant NPC conversations to the
+original Oblivion. It includes save-linked NPC memory, a Memory Journal,
+and a local Control Panel with a live map.
+
+- Interrupt speech by starting a new turn or ending the conversation.
+- News can travel when an NPC who knows it moves between towns.
+- NPCs can remember conversations, follow up on tasks, and respond differently
+  as familiarity and trust change.
+- Say "Make a note: ..." to add an entry to the Memory Journal.
+- Ask a nearby NPC for directions or invite a nearby companion into a scene.
+- Ask a hunter, smith, or medic for a lesson and answer their exercise.
+- Optional gameplay actions let eligible encounters resolve a surrender,
+  permission to pass, or a toll based on your current funds.
+
+Requires classic Oblivion 1.2.0416 and xOBSE. See the README in the archive
+for installation and optional voice requirements.

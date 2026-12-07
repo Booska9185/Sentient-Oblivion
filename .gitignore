@@ -1,0 +1,15 @@
+__pycache__/
+.pytest_cache/
+.venv/
+*.py[cod]
+*.log
+*.sqlite*
+*.db
+.env
+.sentient*
+plugin/build/
+public-release/
+installer/runtime/
+tools/xOBSE/
+Data/Oblivion.esm
+Data/esm_books.json
