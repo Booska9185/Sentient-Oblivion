@@ -1,4 +1,4 @@
-Sentient Oblivion
+Sentient Cyrodiil 2.2 (for classic Oblivion)
 
 Install
 1. Install xOBSE for classic Oblivion 1.2.0416 (https://github.com/llde/xOBSE).

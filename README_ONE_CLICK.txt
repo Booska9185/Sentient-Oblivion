@@ -1,4 +1,4 @@
-Sentient Oblivion | One-Click install
+Sentient Cyrodiil 2.2 | One-Click install
 
 1. Install xOBSE for classic Oblivion 1.2.0416 (https://github.com/llde/xOBSE).
 2. Install the ZIP with Mod Organizer 2 or Vortex and enable OblivionAIChat.esp.

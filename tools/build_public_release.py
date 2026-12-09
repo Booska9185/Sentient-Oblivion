@@ -1,4 +1,4 @@
-"""Build Sentient Oblivion's Nexus and GitHub One-Click release archives."""
+"""Build Sentient Cyrodiil's Nexus and GitHub One-Click release archives."""
 from __future__ import annotations
 
 import argparse
@@ -101,7 +101,7 @@ MaxHistory=12
 Enabled=0
 """
 
-README = """Sentient Oblivion
+README = """Sentient Cyrodiil 2.2
 
 Install
 1. Install xOBSE for classic Oblivion 1.2.0416 (https://github.com/llde/xOBSE).
@@ -228,7 +228,7 @@ def _public_source(source: Path, arcname: str) -> bytes:
 def build(version: str, output_dir: Path, *, oneclick: bool = False,
           installer_kit: Path = INSTALLER_KIT) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
-    filename = f"Sentient Oblivion-{version}-One-Click.zip" if oneclick else f"Sentient Oblivion-{version}-Nexus.zip"
+    filename = f"Sentient Cyrodiil-{version}-One-Click.zip" if oneclick else f"Sentient Cyrodiil-{version}-Nexus.zip"
     archive = output_dir / filename
     source_files = _source_files()
     readme_name = "README_ONE_CLICK.txt" if oneclick else "README_NEXUS.txt"
@@ -260,7 +260,7 @@ def build(version: str, output_dir: Path, *, oneclick: bool = False,
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         _write_text(zf, readme_name, readme)
         _write_text(zf, "RELEASE_NOTES.txt", notes)
-        _write_text(zf, "VERSION.txt", f"Sentient Oblivion {version}\n")
+        _write_text(zf, "VERSION.txt", f"Sentient Cyrodiil {version}\n")
         _write_text(zf, "fomod/ModuleConfig.xml", fomod)
         _write_text(zf, "release_manifest.json", json.dumps({"format": 1, "version": version, "files": manifest}, indent=2) + "\n")
         for source, arcname in source_files:

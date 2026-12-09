@@ -10,8 +10,8 @@ roads, buildings or interiors show up on their own:
 * terrain: each exterior cell's LAND height grid (VHGT), water heights (XCLW), roads (road-piece REFRs);
 * the cell the player stands in: every placed object with its base's object bounds (OBND), doors with
   their destinations, so an interior gets a real floor plan and an exterior a building-level local map;
-* each object's real top-down outline from its mesh (MODL -> NIF, loose files through MO2 or the BSAs),
-  so curved walls, roads and rooms are drawn as they are; a box only when a mesh cannot be read.
+* object outlines and materials from their NIF meshes, and native SpeedTree billboard textures for trees,
+  using loose files and archives through the active load order.
 
 The runtime sends the player's pose (x, y, z, heading, cell and worldspace form IDs) once a second; the
 panel draws the map in the browser from the data served here. Python standard library only.
@@ -35,7 +35,8 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from .map_colors import (MAP_COLORS_VERSION, Tes4LandColors, TextureColors, land_rgb_grid, model_colors,  # map-engine: colours
-                         tes4_land_fields, nif_block_texture, nif_mesh, NIF_TEXTURE)  # map-engine: meshes
+                         tes4_land_fields, model_mesh, nif_block_texture, nif_mesh, texture_mean_rgb,
+                         NIF_TEXTURE)  # map-engine: meshes
 
 # --------------------------------------------------------------------------------------------------
 # Game profile (Oblivion, TES4 plugins with 20-byte record/group headers). Oblivion bases carry no object
@@ -71,6 +72,7 @@ SKIP_RE = re.compile(r"^(nv|dlc\d*|nvdlc\d*)?fx|fogvolume|lightbeam|lightray|god
 def _skip_base(edid: str) -> bool:
     return bool(edid) and bool(SKIP_RE.search(edid))
 LOCAL_R = 2                         # local map: the player's cell and two cells around it (5 x 5)
+GROUND_DETAIL_SIZE = 512
 SEEN_REACH = 9000.0                 # a marker counts as found once the player has been this close (about 2 cells)
 FLAG_COMPRESSED = 0x00040000
 FLAG_DELETED = 0x20
@@ -329,6 +331,7 @@ class MapIndex:
         self.ltex: dict[int, tuple[str, Any]] = {}  # land texture -> ('icon', path) | ('txst', texture set)
         self.txst: dict[int, str] = {}              # texture set -> its diffuse (TX00)
         self.models: dict[int, str] = {}  # base -> its mesh ('meshes\\...nif')
+        self.tree_billboards: dict[int, tuple[str, float, float]] = {}
         self.signature = ""
         self.source = ""
         self.build_seconds = 0.0
@@ -399,7 +402,7 @@ class MapIndex:
                     tree_wh = struct.unpack_from("<2f", v)
                 elif t == b"MODL" and not model:
                     model = model_path(_cstr(v))
-                    if kind != "SCOL" and bounds is not None:
+                    if kind not in ("SCOL", "TREE") and bounds is not None:
                         break
                 elif t == b"ONAM" and len(v) >= 4:  # SCOL: the static of the next DATA placements
                     part_id = p.canon(_I.unpack_from(v)[0])
@@ -414,6 +417,8 @@ class MapIndex:
                 elif model:
                     bounds = DEFAULT_BOUNDS
             big_fx = kind in ("MSTT", "ACTI") and bounds and min(bounds[3] - bounds[0], bounds[4] - bounds[1]) > 6000
+            if kind == "TREE":
+                self.tree_billboards.pop(cid, None)
             if flags & FLAG_DELETED or _skip_base(edid) or big_fx:  # big_fx: flyovers, explosions, smoke columns
                 self.bases.pop(cid, None)
                 self.scol.pop(cid, None)
@@ -424,6 +429,10 @@ class MapIndex:
                     self.models[cid] = model
                 else:
                     self.models.pop(cid, None)
+                if (kind == "TREE" and model.endswith(".spt") and tree_wh
+                        and all(math.isfinite(value) and value > 0 for value in tree_wh)):
+                    stem = model.rsplit("\\", 1)[-1][:-4]
+                    self.tree_billboards[cid] = (f"textures\\trees\\billboards\\{stem}.dds", *tree_wh)
                 if parts:
                     self.scol[cid] = parts
 
@@ -650,9 +659,9 @@ NIF_SKIP_NAME = re.compile(r"editormarker|collision|^marker|occlu|fog", re.I)
 SHAPE_RES = 112         # cells across the longest side of an outline
 SHAPE_MIN_CELL = 8.0    # finest outline cell, in game units
 SHAPE_MAX_TRIS = 120000
-SHAPE_CACHE_VERSION = 4  # 4: real meshes ("m")
+SHAPE_CACHE_VERSION = 5  # Bind each Oblivion mesh part to its NIF texture property.
 DEFAULT_LAND_TEXTURE = 'landscape\\default.dds'  # what the engine paints where a LAND quadrant names no texture
-TERRAIN_COLOR_VERSION = 2
+TERRAIN_COLOR_VERSION = 3
 
 
 def model_path(raw: str) -> str:
@@ -734,6 +743,9 @@ class _Nif:
         if v >= 0x05000006:
             (ngroups,) = struct.unpack_from("<I", d, p)
             p += 4 + 4 * ngroups
+        self._texture_refs: dict[int, tuple[int, int]] = {}
+        self._texture_paths: dict[int, str] = {}
+        self._shape_textures: dict[int, int] = {}
         if sizes is not None:
             self.blocks = []
             for i in range(nblocks):
@@ -744,6 +756,8 @@ class _Nif:
         else:
             self.blocks = [(n, -1, 0) for n in self.names]
             self._locate(p)
+            if 0x0A010000 <= v <= 0x14000005:
+                self._locate_textures(p)
 
     # ---- kinds of block a reference may point at (strict checks for files without block sizes) ----
     def _is(self, ref: int, test) -> bool:
@@ -758,7 +772,8 @@ class _Nif:
         return (n in NIF_NODES or n in NIF_SHAPES or "Node" in n or "Light" in n or "Camera" in n
                 or "Particle" in n or n.startswith("NiTri") and not n.endswith("Data"))
 
-    def _av(self, p: int, strict: bool = False) -> Optional[tuple[str, int, tuple[float, ...], int]]:
+    def _av(self, p: int, strict: bool = False,
+            properties: Optional[list[int]] = None) -> Optional[tuple[str, int, tuple[float, ...], int]]:
         """NiObjectNET + NiAVObject: name, flags, (translation, rotation, scale), end."""
         d = self.d
         if self.version >= 0x14010003:
@@ -808,6 +823,8 @@ class _Nif:
             p += 4 + 4 * n_props
             if strict and not all(r >= 0 and self._is(r, lambda n: n.endswith("Property")) for r in props):
                 return None
+            if properties is not None:
+                properties.extend(props)
         (coll,) = struct.unpack_from("<i", d, p)
         p += 4                                        # collision object
         if strict and not self._is(coll, lambda n: n.startswith("bhk") or "Collision" in n):
@@ -900,28 +917,150 @@ class _Nif:
                 return q, end
         return None
 
+    def _texture_payload(self, p: int, end: int) -> Optional[int]:
+        """Locate the data after a legacy texture or property's NiObjectNET header."""
+        d = self.d
+        (length,) = struct.unpack_from("<I", d, p)
+        if length > 127 or p + 12 + length > end or any(c < 32 for c in d[p + 4:p + 4 + length]):
+            return None
+        p += 4 + length
+        (count,) = struct.unpack_from("<I", d, p)
+        if count > 32 or p + 8 + 4 * count > end:
+            return None
+        refs = struct.unpack_from(f"<{count + 1}i", d, p + 4)
+        if not all(self._is(ref, self._extra_kind) for ref in refs[:-1]):
+            return None
+        if not self._is(refs[-1], lambda name: name.endswith("Controller")):
+            return None
+        return p + 8 + 4 * count
+
+    def _texture_desc(self, p: int, end: int) -> Optional[tuple[int, int, int]]:
+        source, clamp, filter_mode, uv_set = struct.unpack_from("<iIII", self.d, p)
+        if not self._is(source, lambda name: name == "NiSourceTexture") or clamp > 3 or filter_mode > 7 or uv_set > 63:
+            return None
+        p += 16 + (4 if self.version <= 0x0A040001 else 0)
+        transform = self.d[p]
+        if transform > 1:
+            return None
+        p += 1 + (32 if transform else 0)
+        return (source, uv_set, p) if p <= end else None
+
+    def _legacy_texture_property(self, p: int, end: int) -> Optional[tuple[int, int, int]]:
+        mode, count = struct.unpack_from("<II", self.d, p)
+        if mode > 8 or count > 10:
+            return None
+        p += 8
+        base, uv_set = -1, 0
+        for slot in range(max(5, count)):
+            has_texture = self.d[p]
+            p += 1
+            if has_texture > 1:
+                return None
+            if not has_texture:
+                continue
+            entry = self._texture_desc(p, end)
+            if entry is None:
+                return None
+            source, uv, p = entry
+            if slot == 0:
+                base, uv_set = source, uv
+            elif slot == 5:
+                p += 24  # Bump luma scale, luma offset and 2 by 2 matrix.
+        (shader_count,) = struct.unpack_from("<I", self.d, p)
+        if shader_count > 16:
+            return None
+        p += 4
+        for _ in range(shader_count):
+            used = self.d[p]
+            p += 1
+            if used > 1:
+                return None
+            if used:
+                entry = self._texture_desc(p, end)
+                if entry is None:
+                    return None
+                p = entry[2] + 4  # Shader map index.
+        return (base, uv_set, p) if p <= end else None
+
+    def _legacy_texture_source(self, p: int, end: int) -> Optional[tuple[str, int]]:
+        external, length = struct.unpack_from("<BI", self.d, p)
+        if external > 1 or length > 512:
+            return None
+        start = p + 5
+        p = start + length
+        size = 17 + (1 if self.version >= 0x0A010067 else 0)
+        if p + size > end:
+            return None
+        raw = self.d[start:p].rstrip(b"\0")
+        if external and (not raw.lower().endswith((b".dds", b".tga", b".bmp")) or any(c < 32 for c in raw)):
+            return None
+        (pixel_ref,) = struct.unpack_from("<i", self.d, p)
+        if not self._is(pixel_ref, lambda name: name in ("NiPixelData", "NiPersistentSrcTextureRendererData")):
+            return None
+        if any(flag > 1 for flag in self.d[p + 16:p + size]):
+            return None
+        return (raw.decode("cp1252", "replace") if external else "", p + size)
+
+    def _locate_textures(self, start: int) -> None:
+        """Resolve materials within the gaps between already identified geometry blocks."""
+        anchors = [(i, p, size) for i, (_name, p, size) in enumerate(self.blocks) if p >= 0]
+        left, pos = -1, start
+        for right, end, size in anchors + [(self.nb, len(self.d), 0)]:
+            for i in range(left + 1, right):
+                kind = self.names[i]
+                if kind not in ("NiTexturingProperty", "NiSourceTexture"):
+                    continue
+                for match in self._NAME_AT.finditer(self.d, pos, end):
+                    try:
+                        payload = self._texture_payload(match.start(), end)
+                        if payload is None:
+                            continue
+                        if kind == "NiTexturingProperty":
+                            parsed = self._legacy_texture_property(payload, end)
+                            if parsed is None:
+                                continue
+                            source, uv_set, pos = parsed
+                            self._texture_refs[i] = source, uv_set
+                        else:
+                            parsed_source = self._legacy_texture_source(payload, end)
+                            if parsed_source is None:
+                                continue
+                            path, pos = parsed_source
+                            self._texture_paths[i] = path
+                    except (IndexError, struct.error):
+                        continue
+                    break
+            left, pos = right, end + size
+
+    def texture_block_of(self, i: int) -> Optional[int]:
+        return self._shape_textures.get(i)
+
     def triangles(self, spans=None) -> list[tuple[float, ...]]:
         """Every visible triangle as (x1, y1, z1, x2, y2, z2, x3, y3, z3) in model space."""
         out: list[tuple[float, ...]] = []
+        self._corner_uv = []
         if not self.blocks or self.blocks[0][1] < 0:
             return out
         ident = ((1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0), 1.0)
-        stack = [(0, ident, True)]
+        self._shape_textures.clear()
+        stack = [(0, ident, True, None)]
         seen: set[int] = set()
         while stack:
-            i, (R, T, S), root = stack.pop()
+            i, (R, T, S), root, inherited = stack.pop()
             if i in seen or not 0 <= i < len(self.blocks):
                 continue
             seen.add(i)
             typ, p, size = self.blocks[i]
             if p < 0 or (typ not in NIF_NODES and typ not in NIF_SHAPES):
                 continue
-            av = self._av(p)
+            properties: list[int] = []
+            av = self._av(p, properties=properties)
             if not av:
                 continue
             name, flags, t, q = av
             if flags & 1 or NIF_SKIP_NAME.search(name):   # hidden, or editor/collision helpers
                 continue
+            texture = next((self._texture_refs[prop] for prop in properties if prop in self._texture_refs), inherited)
             if root:   # the root's own placement is replaced by the reference's
                 R2, T2, S2 = R, T, S
             else:
@@ -933,13 +1072,17 @@ class _Nif:
                 (nc,) = struct.unpack_from("<I", self.d, q)
                 for c in struct.unpack_from("<%di" % nc, self.d, q + 4):
                     if c >= 0:
-                        stack.append((c, (R2, T2, S2), False))
+                        stack.append((c, (R2, T2, S2), False, texture))
                 continue
             (data_ref,) = struct.unpack_from("<i", self.d, q)
-            geo = self._geometry(data_ref)
+            source, uv_set = texture if texture is not None else (None, 0)
+            geo = self._geometry(data_ref, uv_set)
             if not geo:
                 continue
-            verts, tris = geo
+            if source is not None:
+                self._shape_textures[i] = source
+            verts, tris = geo[0], geo[1]
+            uv = geo[2] if len(geo) > 2 else None
             r = R2
             pts = []
             for k in range(0, len(verts), 3):
@@ -953,6 +1096,10 @@ class _Nif:
                 a, b, c = tris[k], tris[k + 1], tris[k + 2]
                 if a < n and b < n and c < n and a != b and b != c and a != c:
                     out.append(pts[a] + pts[b] + pts[c])
+                    if uv and 2 * c + 1 < len(uv):
+                        self._corner_uv.append((uv[2 * a], uv[2 * a + 1], uv[2 * b], uv[2 * b + 1], uv[2 * c], uv[2 * c + 1]))
+                    else:
+                        self._corner_uv.append(None)
             if spans is not None and len(out) > first:
                 spans.append((i, first, len(out)))  # which shape block made these triangles
             if len(out) > SHAPE_MAX_TRIS:
@@ -966,6 +1113,8 @@ class _Nif:
         """The texture a block names (the map colours each part by it). Files without block sizes: the n-th
         NiSourceTexture is the n-th texture path in the file."""
         typ, p, size = self.blocks[i]
+        if i in self._texture_paths:
+            return self._texture_paths[i] or None
         if p >= 0 and size > 0:
             return nif_block_texture(self.d, typ, p, p + size, self.strings)
         if typ != "NiSourceTexture":
@@ -976,19 +1125,19 @@ class _Nif:
             self._source_paths = dict(zip(srcs, paths)) if len(srcs) == len(paths) else {}
         return self._source_paths.get(i)
 
-    def _geometry(self, i: int) -> Optional[tuple[tuple[float, ...], tuple[int, ...]]]:
+    def _geometry(self, i: int, uv_set: int = 0) -> Optional[tuple[tuple[float, ...], tuple[int, ...], Optional[tuple[float, ...]]]]:
         if not 0 <= i < len(self.blocks):
             return None
         typ, p, size = self.blocks[i]
         if p < 0 or typ not in self.DATA_TYPES:
             return None
         try:
-            g = self._parse_geometry(p, p + size if size else len(self.d), typ, False)
+            g = self._parse_geometry(p, p + size if size else len(self.d), typ, False, uv_set)
         except (struct.error, IndexError):
             return None
-        return (g[0], g[1]) if g else None
+        return (g[0], g[1], getattr(self, "_parsed_uv", None)) if g else None
 
-    def _parse_geometry(self, p: int, end: int, typ: str, strict: bool):
+    def _parse_geometry(self, p: int, end: int, typ: str, strict: bool, uv_set: int = 0):
         """NiGeometryData + NiTriShapeData/NiTriStripsData: (vertices, triangle indices, end) or None."""
         d, v = self.d, self.version
         start = p
@@ -1025,6 +1174,10 @@ class _Nif:
         nuv = (flags & 1) if self.bs202 else (flags & 63)
         if strict and nuv > 8:
             return None
+        self._parsed_uv = None
+        uv_start = p + 8 * nv * uv_set
+        if uv_set < nuv and uv_start + 8 * nv <= end:
+            self._parsed_uv = struct.unpack_from("<%df" % (2 * nv), d, uv_start)
         p += 8 * nv * nuv
         (cons,) = struct.unpack_from("<H", d, p)
         p += 2
@@ -1267,6 +1420,25 @@ class MeshLibrary:
         except Exception:
             return None
 
+    def tree_outline(self, path: str, width: float, height: float) -> Optional[dict[str, Any]]:
+        """Place the original Oblivion tree image on two crossed, alpha-tested cards."""
+        where, src = self.locate(path)
+        data = self.read(where, src, path)
+        if not data:
+            return None
+        radius = width * 0.5
+        triangles = []
+        for x, y in ((radius, 0), (0, radius)):
+            a, b = (-x, -y, 0), (x, y, 0)
+            c, d = (x, y, height), (-x, -y, height)
+            triangles.extend((a + b + c, a + c + d))
+        uv = [(0, 1, 1, 1, 1, 0), (0, 1, 1, 0, 0, 0)] * 2
+        rgb = texture_mean_rgb(data) or (80, 106, 62)
+        mesh = model_mesh([(rgb, triangles, uv, path)])
+        if mesh is None:
+            return None
+        return {"b": [-radius, -radius, width, 1, 1, 0, height / 15], "rgb": rgb, "m": mesh}
+
 
 class LiveMap:
     def __init__(self, game_root: str | Path, cache_dir: str | Path | None = None) -> None:
@@ -1279,6 +1451,8 @@ class LiveMap:
         self.error = ""
         self.state = "idle"
         self._terrain_cache: dict[int, bytes] = {}
+        self._ground_cache: dict[tuple[int, int, int], bytes] = {}
+        self._ground_lock = threading.Lock()
         self._local_cache: dict[tuple, dict[str, Any]] = {}
         self._last_exterior: Optional[dict[str, Any]] = None
         self._seen: dict[str, dict[str, list[str]]] = {}
@@ -1310,16 +1484,20 @@ class LiveMap:
                 self._textures = TextureColors(read)
             return self._textures
 
+    def _ltex_path(self, idx: MapIndex, fid: Optional[int]) -> str:
+        entry = idx.ltex.get(fid)
+        if entry is not None:
+            kind, value = entry
+            path = value if kind == "icon" else idx.txst.get(value, "")
+            if path:
+                return path
+        return DEFAULT_LAND_TEXTURE
+
     def _ltex_rgb(self, fid: Optional[int]) -> tuple[int, int, int]:
         idx, tex = self._index, self._texture_colors()
         if tex is None or idx is None:
             return (118, 108, 90)
-        entry = idx.ltex.get(fid) if fid is not None else None
-        path = ""
-        if entry is not None:
-            kind, value = entry
-            path = value if kind == "icon" else idx.txst.get(value, "")
-        return tex.color(path or DEFAULT_LAND_TEXTURE)
+        return tex.color(self._ltex_path(idx, fid))
 
     def _land_colors(self, fields: Optional[dict]) -> Optional[Tes4LandColors]:
         return Tes4LandColors(fields, self._ltex_rgb) if fields else None
@@ -1611,7 +1789,7 @@ class LiveMap:
         minx, miny, maxx, maxy = self._bounds(wid)
         ncx, ncy = maxx - minx + 1, maxy - miny + 1
         per = 32
-        while per > 2 and max(ncx, ncy) * per > 1600:
+        while per > 4 and max(ncx, ncy) * per > 2200:
             per //= 2
         step = (GRID - 1) // per
         width, height = ncx * per, ncy * per
@@ -1621,10 +1799,14 @@ class LiveMap:
         default_water = float(w.get("water_height", -1e9))
         water: list[float] = []
         roads: list[list[float]] = []
-        color_per = min(per, 16)
-        color_step = (GRID - 1) // color_per
+        color_per = 64 if max(ncx, ncy) * 64 <= 4200 else 32
         color_w = ncx * color_per
         rgb = bytearray(color_w * ncy * color_per * 3)
+        tex = self._texture_colors()
+
+        def landscape_image(fid: Optional[int]) -> Optional[bytes]:
+            return tex.image(self._ltex_path(idx, fid)) if tex is not None else None
+
         cells = idx.world_cells.get(wid, {})
         road_bases = {k for k, (kind, _b, ed) in idx.bases.items() if kind in ("STAT", "SCOL") and ROAD_RE.search(ed) and not ROAD_SKIP_RE.search(ed)}
         for gy in range(maxy, miny - 1, -1):
@@ -1648,10 +1830,12 @@ class LiveMap:
                 shades = self._land_colors(fields[0]) if fields else None
                 if shades is not None:
                     cy0 = (maxy - gy) * color_per
+                    detail = shades.paint(landscape_image, color_per, gx, gy)
                     for r in range(color_per):
+                        row_bytes = color_per * 3
                         at = ((cy0 + r) * color_w + (gx - minx) * color_per) * 3
-                        rgb[at:at + color_per * 3] = land_rgb_grid(shades, [(color_per - 1 - r) * color_step],
-                                                                   range(0, color_per * color_step, color_step))
+                        source = (color_per - 1 - r) * row_bytes
+                        rgb[at:at + row_bytes] = detail[source:source + row_bytes]
                 ox = (gx - minx) * per
                 oy = (maxy - gy) * per  # north row first
                 for r in range(per):
@@ -1691,6 +1875,44 @@ class LiveMap:
         return cache.get(key)
 
     # ---- local map ----
+    def ground(self, wid_hex: str, gx: int, gy: int) -> Optional[bytes]:
+        idx = self._index
+        if idx is None:
+            return None
+        wid = self._hex_id(wid_hex)
+        if not wid_hex:
+            wid = next((fid for fid, world in idx.worlds.items()
+                        if str(world.get("edid", "")).lower() == DEFAULT_WORLD), None)
+        if wid not in idx.worlds:
+            return None
+        grid = (gx, gy)
+        key = (wid, gx, gy)
+        with self._ground_lock:
+            hit = self._ground_cache.get(key)
+            if hit is not None:
+                return hit
+            groups = idx.world_cells.get(wid, {}).get(grid)
+            fields = []
+            _, land = idx.cell_refs(groups, fields) if groups else ({}, None)
+            if land is None:
+                pwid, (scale, dx, dy) = self._map_world(wid)
+                if pwid == wid or (scale, dx, dy) != (1.0, 0.0, 0.0):
+                    return None
+                groups = idx.world_cells.get(pwid, {}).get(grid)
+                if not groups:
+                    return None
+                fields.clear()
+                _, land = idx.cell_refs(groups, fields)
+            tex = self._texture_colors()
+            if land is None or not fields or tex is None:
+                return None
+            shades = Tes4LandColors(fields[0], lambda fid: tex.color(self._ltex_path(idx, fid)))
+            hit = shades.paint(lambda fid: tex.image(self._ltex_path(idx, fid)), GROUND_DETAIL_SIZE, gx, gy)
+            if len(self._ground_cache) >= 64:
+                self._ground_cache.pop(next(iter(self._ground_cache)))
+            self._ground_cache[key] = hit
+            return hit
+
     def local_view(self, pose: dict[str, Any]) -> Optional[dict[str, Any]]:
         idx = self._index
         if not idx or not pose or "x" not in pose:
@@ -1773,7 +1995,7 @@ class LiveMap:
                     hit["objects"].insert(0, [round((rx1 + rx2) / 2), round((ry1 + ry2) / 2), round(rz),
                                               round(math.atan2(rx2 - rx1, ry2 - ry1), 3), 1.0, -hw, -hl, 0, hw, hl, 0, "road", -1])
             hit.update(mode="exterior", known=True, no_bounds=True, world=f"{wid:08X}", cell=[gx, gy], radius=LOCAL_R, lands=lands, grid=GRID, cell_size=CELL,
-                       markers=[m for m in self.markers(wid) if x0 - CELL <= m["x"] < x1 + CELL and y0 - CELL <= m["y"] < y1 + CELL])
+                       ground_detail_n=GROUND_DETAIL_SIZE, markers=[m for m in self.markers(wid) if x0 - CELL <= m["x"] < x1 + CELL and y0 - CELL <= m["y"] < y1 + CELL])
             self._remember(key, hit)
         return hit
 
@@ -1821,8 +2043,11 @@ class LiveMap:
             k = classify(kind, edid)
             if k == "pole":
                 bnd = (-24, -24, bnd[2], 24, 24, bnd[5])
-            use_model = k != "tree" and (box is None or k not in ("pole", "door"))  # SpeedTree has no NIF
-            mid = self._model_id(idx.models.get(base, "")) if use_model else -1
+            if k == "tree":
+                mid = self._model_id(f"tree:{base:08x}") if base in idx.tree_billboards else -1
+            else:
+                use_model = box is None or k not in ("pole", "door")
+                mid = self._model_id(idx.models.get(base, "")) if use_model else -1
             objs.append([round(x), round(y), round(z), round(rz, 3), round(s, 3)] + list(bnd) + [k, mid])
 
         for rid, r in refs.items():
@@ -1886,32 +2111,36 @@ class LiveMap:
                     break
                 model = self._shape_todo.pop(0)
             try:
-                where, src = lib.locate(model)
-                stamp = lib.stamp(where, src) if where else ""
-                hit = self._shape_disk.get(model)
-                data = None
-                if hit and hit[0] == stamp:
-                    shape = hit[1]
+                if model.startswith("tree:"):
+                    tree = idx.tree_billboards.get(int(model[5:], 16))
+                    shape = lib.tree_outline(*tree) if tree else None
                 else:
-                    data = lib.read(where, src, model) if where else None
-                    shape = lib.outline(data)
-                    self._shape_disk[model] = [stamp, shape]
-                    dirty = True
-                if isinstance(shape, dict) and shape.get("rgbv") != MAP_COLORS_VERSION and (tex := self._texture_colors()):
-                    if data is None and where:
-                        data = lib.read(where, src, model)
+                    where, src = lib.locate(model)
+                    stamp = lib.stamp(where, src) if where else ""
+                    hit = self._shape_disk.get(model)
+                    data = None
+                    if hit and hit[0] == stamp:
+                        shape = hit[1]
+                    else:
+                        data = lib.read(where, src, model) if where else None
+                        shape = lib.outline(data)
+                        self._shape_disk[model] = [stamp, shape]
+                        dirty = True
+                    if isinstance(shape, dict) and shape.get("rgbv") != MAP_COLORS_VERSION and (tex := self._texture_colors()):
+                        if data is None and where:
+                            data = lib.read(where, src, model)
 
-                    def material(rel: str) -> Optional[bytes]:
-                        mw, ms = lib.locate(rel)
-                        return lib.read(mw, ms, rel) if mw else None
+                        def material(rel: str) -> Optional[bytes]:
+                            mw, ms = lib.locate(rel)
+                            return lib.read(mw, ms, rel) if mw else None
 
-                    shape["rgb"], shape["roof"] = model_colors(data, tex, material)
-                    try:
-                        shape["m"] = nif_mesh(_Nif(data), tex, material, shape["rgb"]) if data else None
-                    except Exception:
-                        shape["m"] = None
-                    shape["rgbv"] = MAP_COLORS_VERSION
-                    dirty = True
+                        shape["rgb"], shape["roof"] = model_colors(data, tex, material)
+                        try:
+                            shape["m"] = nif_mesh(_Nif(data), tex, material, shape["rgb"]) if data else None
+                        except Exception:
+                            shape["m"] = None
+                        shape["rgbv"] = MAP_COLORS_VERSION
+                        dirty = True
             except Exception:
                 shape = None
             with self._shape_lock:

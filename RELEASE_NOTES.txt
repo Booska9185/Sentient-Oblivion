@@ -1,24 +1,9 @@
-Sentient Oblivion 1.0.0
+Sentient Cyrodiil 2.2
 
-Living-world AI dialogue, open-mic + [O] voiced player roleplay, native FaceGen
-lip-sync, save-synced NPC memory, and a live 3D map for classic Oblivion 1.2.0416
-with OBSE/xOBSE.
+Live 3D Map
+- Uses the game's fine land height samples and unblurred terrain color detail.
+- Restores placed Oblivion trees with original alpha-cutout billboard textures, position, rotation, and scale.
+- Keeps diffuse textures and UVs on real building and object meshes.
+- Loads texture files from the player's active game data and archives; no Bethesda assets are bundled.
 
-Highlights
-- Base-game-only support: requires only Oblivion.esm (Shivering Isles, Knights
-  of the Nine, and other DLCs are detected and integrated automatically when active).
-- Interrupt speech by starting a new turn or ending the conversation.
-- Hands-free open mic ([V]) and voiced player roleplay ([O]) with 3rd-person
-  lip-sync and calibrated close, mid, and shouted earshot perception.
-- True interior room line-of-sight gating (keeps conversations inside your room
-  rather than pulling NPCs across locked doors or walls).
-- Natural tavern and furniture staging: respects seated, sleeping, mounted, and
-  combat NPCs and turns heads smoothly without body-snap jitter.
-- Safe save serialization during NPC walk-overs and radiant conversations.
-- News can travel when an NPC who knows it moves between towns.
-- Local Control Panel & Live 3D Map at http://127.0.0.1:17814, Memory Journal
-  ("Make a note: ..."), local directions, companion joining, skill lessons, and
-  optional allowlisted gameplay actions.
-
-Requires classic Oblivion 1.2.0416 and OBSE/xOBSE.
-Community & Support Discord: https://discord.gg/ahYdDkcdZ5
+The release retains the existing OBSE/xOBSE bridge, living NPC conversations, voice features, and save-linked memory system.

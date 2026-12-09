@@ -16,7 +16,7 @@ import struct
 import threading
 import zlib
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 
 # ── TES4 BSA (Oblivion, version 103) ─────────────────────────────────────────
@@ -299,15 +299,24 @@ class GameAssets:
             out += rgba[start:start + w * 4]
         return w, h, out
 
-    def png(self, game_path: str, crop: Optional[tuple[int, int, int, int]] = None) -> Optional[bytes]:
+    def png(self, game_path: str, crop: Optional[tuple[int, int, int, int]] = None,
+            *, read_texture: Optional[Callable[[str], Optional[bytes]]] = None) -> Optional[bytes]:
         key = str(game_path or "").strip().lower()
-        cache_key = key + ("|%d,%d,%d,%d" % crop if crop else "")
+        if key.startswith("raw/"):
+            key = key[4:]
+        key = key.replace("/", "\\")
+        cache_key = f"map/{key}" if read_texture else key
+        if crop:
+            cache_key += "|%d,%d,%d,%d" % crop
         with self._lock:
             if cache_key in self._cache:
                 return self._cache[cache_key]
         result: Optional[bytes] = None
         try:
-            raw = self._read_raw(key)
+            if read_texture:
+                raw = next(((name, data) for name in self.candidates(key) if (data := read_texture(name))), None)
+            else:
+                raw = self._read_raw(key)
             if raw:
                 name, data = raw
                 if name.endswith(".dds"):
@@ -317,7 +326,7 @@ class GameAssets:
                 else:
                     w = h = 0
                     rgba = bytearray()
-                if w and h and w * h <= 2048 * 1024:
+                if w and h and w * h <= 4096 * 4096:
                     if crop:
                         w, h, rgba = self._crop(w, h, rgba, crop)
                     result = _encode_png(w, h, rgba)

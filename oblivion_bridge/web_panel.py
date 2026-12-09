@@ -1360,7 +1360,7 @@ function mapFrame() {
     $m('map-floor-label').hidden = true;
     mapDrawWorld3D(cv, ctx, g, W, H, dpr, pin);
   } else mapDrawLocal(cv, ctx, g, W, H, dpr, pin, mini);
-  if (MAPCFG.magic && !mini && !inside) {
+  if (false && MAPCFG.magic && !mini && !inside) {
     if (!document.hidden) {
       g.save(); g.globalCompositeOperation = 'destination-over'; mapMotes(g, W, H, dpr); g.restore();
       clearTimeout(MAPV.magicTimer);
@@ -1371,8 +1371,12 @@ function mapFrame() {
 }
 
 function mapSize(canvas) {
-  const rect = canvas.getBoundingClientRect(), dpr = Math.min(2, window.devicePixelRatio || 1);
-  const W = Math.max(50, Math.round(rect.width * dpr)), H = Math.max(50, Math.round(rect.height * dpr));
+  const rect = canvas.getBoundingClientRect();
+  const cssW = Math.max(50, rect.width), cssH = Math.max(50, rect.height);
+  const long = Math.max(cssW, cssH);
+  let dpr = Math.max(window.devicePixelRatio || 1, 2);
+  if (long > 240) dpr = Math.min(4, Math.max(dpr, 3840 / long));
+  const W = Math.max(50, Math.round(cssW * dpr)), H = Math.max(50, Math.round(cssH * dpr));
   if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
   return { W, H, dpr };
 }
@@ -1433,6 +1437,7 @@ function mapEnsureGL(hudCanvas, W, H) {
     }
     glCanvas.addEventListener('webglcontextlost', ev => {
       ev.preventDefault();
+      if (hudCanvas._gl) hudCanvas._gl.lost = true;
       hudCanvas._gl = null;
     });
     hudCanvas._glCanvas = glCanvas;
@@ -1458,6 +1463,7 @@ function mapEnsureGL(hudCanvas, W, H) {
     in vec3 aNorm;
     in vec4 aCol;
     in float aParam;
+    in vec2 aUV;
     uniform mat4 uMVP;
     uniform vec3 uOrigin;
     uniform mat4 uShadowMVP;
@@ -1467,12 +1473,16 @@ function mapEnsureGL(hudCanvas, W, H) {
     out vec4 vCol;
     out float vParam;
     out vec2 vWorldXY;
+    out vec3 vWorld;
     out vec4 vShadow;
+    out vec2 vUV;
     void main() {
       vShadow = uShadowMVP * vec4(aPos + aNorm * uShadowPush - uShadowOrigin, 1.0);
       vNorm = aNorm;
       vCol = aCol;
       vParam = aParam;
+      vUV = aUV;
+      vWorld = aPos;
       vWorldXY = aPos.xy;
       gl_Position = uMVP * vec4(aPos - uOrigin, 1.0);
     }` : `
@@ -1480,6 +1490,7 @@ function mapEnsureGL(hudCanvas, W, H) {
     attribute vec3 aNorm;
     attribute vec4 aCol;
     attribute float aParam;
+    attribute vec2 aUV;
     uniform mat4 uMVP;
     uniform vec3 uOrigin;
     uniform mat4 uShadowMVP;
@@ -1489,12 +1500,16 @@ function mapEnsureGL(hudCanvas, W, H) {
     varying vec4 vCol;
     varying float vParam;
     varying vec2 vWorldXY;
+    varying vec3 vWorld;
     varying vec4 vShadow;
+    varying vec2 vUV;
     void main() {
       vShadow = uShadowMVP * vec4(aPos + aNorm * uShadowPush - uShadowOrigin, 1.0);
       vNorm = aNorm;
       vCol = aCol;
       vParam = aParam;
+      vUV = aUV;
+      vWorld = aPos;
       vWorldXY = aPos.xy;
       gl_Position = uMVP * vec4(aPos - uOrigin, 1.0);
     }`;
@@ -1513,20 +1528,46 @@ function mapEnsureGL(hudCanvas, W, H) {
     float contourAmt(float val, float stepSize) { return 0.0; }
     float gridAmt(vec2 xy, float stepSize) { return 0.0; }`;
 
+  const normalFn = extDeriv ? `
+    vec3 shadeNormal(vec3 n, vec2 uv) {
+      if (uNormalOn < 0.5) return n;
+      vec3 dp1 = dFdx(vWorld);
+      vec3 dp2 = dFdy(vWorld);
+      vec2 duv1 = dFdx(uv);
+      vec2 duv2 = dFdy(uv);
+      float det = duv1.x * duv2.y - duv1.y * duv2.x;
+      if (abs(det) < 1e-10) return n;
+      vec3 tangent = (dp1 * duv2.y - dp2 * duv1.y) * sign(det);
+      tangent -= n * dot(n, tangent);
+      float tangentLength = length(tangent);
+      if (tangentLength < 1e-5) return n;
+      tangent /= tangentLength;
+      vec3 alongV = (dp2 * duv1.x - dp1 * duv2.x) * sign(det);
+      vec3 bitangent = cross(n, tangent);
+      bitangent *= dot(bitangent, alongV) < 0.0 ? -1.0 : 1.0;
+      vec3 ts = ${isGL2 ? 'texture' : 'texture2D'}(uNormal, uv).xyz * 2.0 - 1.0;
+      return normalize(tangent * ts.x + bitangent * ts.y + n * ts.z);
+    }` : `
+    vec3 shadeNormal(vec3 n, vec2 uv) { return n; }`;
+
   const fMesh = (isGL2 ? `#version 300 es
     precision highp float;
     in vec3 vNorm;
     in vec4 vCol;
     in float vParam;
     in vec2 vWorldXY;
+    in vec3 vWorld;
     in vec4 vShadow;
+    in vec2 vUV;
     out vec4 fragColor;` : `${extDeriv ? '#extension GL_OES_standard_derivatives : enable\n' : ''}
     precision highp float;
     varying vec3 vNorm;
     varying vec4 vCol;
     varying float vParam;
     varying vec2 vWorldXY;
-    varying vec4 vShadow;`) + `
+    varying vec3 vWorld;
+    varying vec4 vShadow;
+    varying vec2 vUV;`) + `
     uniform sampler2D uShadow;
     uniform float uShadowOn;
     uniform float uShadowTexel;
@@ -1555,36 +1596,68 @@ function mapEnsureGL(hudCanvas, W, H) {
     uniform float uMagic;
     uniform float uInterior;
     uniform float uWaveScale;
+    uniform sampler2D uAlbedo;
+    uniform float uAlbedoOn;
+    uniform sampler2D uNormal;
+    uniform float uNormalOn;
+    uniform sampler2D uGround;
+    uniform float uGroundOn;
+    uniform vec2 uGroundOrigin;
+    uniform vec2 uGroundSpan;
+    uniform sampler2D uGroundDetail;
+    uniform float uGroundDetailOn;
+    uniform vec2 uGroundDetailOrigin;
+    uniform vec2 uGroundDetailSpan;
     uniform vec3 uSunCol;
     uniform vec3 uSkyCol;
     uniform vec3 uFillCol;
     ${derivFn}
+    ${normalFn}
     void main() {
       vec3 n = normalize(vNorm);
-      float sun = max(0.0, dot(n, normalize(vec3(0.54, 0.44, 0.72)))) * mix(0.26, 1.0, shadowLit());
-      float fill = max(0.0, dot(n, normalize(vec3(-0.48, -0.34, 0.55))));
-      float hemi = 0.46 + 0.14 * n.z;
-      float light = clamp(hemi + 0.46 * sun + 0.14 * fill, 0.28, 0.98);
-      vec3 rgb = vCol.rgb * light;
+      vec2 tuv = vUV;
+      vec3 albedo = vCol.rgb;
+      if (uAlbedoOn > 0.5) {
+        vec4 surf = ${isGL2 ? 'texture' : 'texture2D'}(uAlbedo, tuv);
+        if (surf.a < 1.0 / 255.0) discard;
+        albedo = surf.rgb * vCol.a;
+      }
+      n = shadeNormal(n, tuv);
+      float nd = dot(n, normalize(vec3(0.54, 0.44, 0.72)));
+      float ndl = clamp(nd, 0.0, 1.0);
+      float shade = mix(0.62, 1.0, shadowLit());
+      float groundMapped = 0.0;
+      if (vParam >= 0.0) {
+        if (uGroundOn > 0.5) {
+          vec2 uv = (vWorldXY - uGroundOrigin) / uGroundSpan;
+          albedo = ${isGL2 ? 'texture' : 'texture2D'}(uGround, uv).rgb;
+          groundMapped = 1.0;
+        }
+        if (uGroundDetailOn > 0.5) {
+          vec2 uv = (vWorldXY - uGroundDetailOrigin) / uGroundDetailSpan;
+          if (all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)))) {
+            vec4 detail = ${isGL2 ? 'texture' : 'texture2D'}(uGroundDetail, uv);
+            albedo = albedo * (1.0 - detail.a) + detail.rgb;
+            groundMapped = max(groundMapped, detail.a);
+          }
+        }
+      }
+      vec3 lit = albedo * (0.72 + 0.5 * ndl * shade);
+      vec3 rgb = lit;
       if (uInterior > 0.5) {
-        float neutral = 0.65 + 0.12 * n.z + 0.28 * sun + 0.10 * fill;
-        rgb = vParam < -2.5 ? vCol.rgb : vCol.rgb * min(1.0, neutral);
-      } else if (uMagic > 0.5) {
-        vec3 lit = uSkyCol * (0.44 + 0.20 * n.z) + uSunCol * (0.80 * sun) + uFillCol * fill;
-        rgb = vCol.rgb * lit;
-        float wet = 1.0 - smoothstep(0.0, 0.1, abs(vParam + 1.25));  /* water only (MAP_WATER_PARAM); walls and meshes use -1 */
+        rgb = albedo * (0.8 + 0.42 * ndl * shade);
+      } else {
+        float wet = 1.0 - smoothstep(0.0, 0.1, abs(vParam + 1.25));
         if (wet > 0.0) {
           vec2 p = vWorldXY * uWaveScale;
           float t = uTime;
           float w1 = sin(p.x * 0.23 + t * 0.9) * sin(p.y * 0.19 - t * 0.7);
-          float w2 = sin((p.x - p.y) * 0.11 + t * 0.45) * sin((p.x + p.y) * 0.07 - t * 0.35);
-          float glint = smoothstep(0.55, 1.0, w1 * 0.65 + w2 * 0.55);
-          float swell = 0.5 + 0.5 * sin(p.x * 0.031 + p.y * 0.027 + t * 0.25);
-          rgb = mix(rgb, vCol.rgb * (0.82 + 0.16 * swell) + vec3(0.26, 0.48, 0.52) * glint * 0.55, wet);
+          float glint = smoothstep(0.55, 1.0, w1);
+          rgb = mix(rgb, albedo * (0.75 + 0.35 * ndl * shade) + vec3(0.45, 0.55, 0.62) * glint * 0.35, wet);
         }
       }
-      if (uContourStep > 0.0 && vParam >= 0.0) {
-        rgb = mix(rgb, uContourCol.rgb, contourAmt(vParam, uContourStep) * uContourCol.a);
+      if (uContourStep > 0.0 && vParam >= 0.0 && groundMapped < 1.0) {
+        rgb = mix(rgb, uContourCol.rgb, contourAmt(vParam, uContourStep) * uContourCol.a * (1.0 - groundMapped));
       }
       if (uGridStep > 0.0 && vParam < -1.5) {
         rgb = mix(rgb, uGridCol.rgb, gridAmt(vWorldXY, uGridStep) * uGridCol.a);
@@ -1594,7 +1667,7 @@ function mapEnsureGL(hudCanvas, W, H) {
         float edge = max(q.x, q.y);
         rgb = mix(rgb, uBg, smoothstep(0.68, 0.98, edge));
       }
-      vec4 outCol = vec4(rgb, vCol.a * uAlphaMul);
+      vec4 outCol = vec4(rgb, (uAlbedoOn > 0.5 ? 1.0 : vCol.a) * uAlphaMul);
       ${isGL2 ? 'fragColor = outCol;' : 'gl_FragColor = outCol;'}
     }`;
 
@@ -1671,21 +1744,32 @@ function mapEnsureGL(hudCanvas, W, H) {
 
   ctx = {
     gl, isGL2, extUint,
-    mesh: link(vMesh, fMesh, ['aPos', 'aNorm', 'aCol', 'aParam'],
+    mesh: link(vMesh, fMesh, ['aPos', 'aNorm', 'aCol', 'aParam', 'aUV'],
       ['uMVP', 'uOrigin', 'uFadeCenter', 'uFadeHalf', 'uBg', 'uContourStep', 'uContourCol', 'uGridStep', 'uGridCol', 'uAlphaMul', 'uTime', 'uMagic', 'uInterior', 'uWaveScale', 'uSunCol', 'uSkyCol', 'uFillCol',
-       'uShadowMVP', 'uShadowOrigin', 'uShadowPush', 'uShadow', 'uShadowOn', 'uShadowTexel', 'uShadowBias']),
+       'uShadowMVP', 'uShadowOrigin', 'uShadowPush', 'uShadow', 'uShadowOn', 'uShadowTexel', 'uShadowBias',
+       'uGround', 'uGroundOn', 'uGroundOrigin', 'uGroundSpan', 'uGroundDetail', 'uGroundDetailOn', 'uGroundDetailOrigin', 'uGroundDetailSpan',
+       'uAlbedo', 'uAlbedoOn', 'uNormal', 'uNormalOn']),
     line: link(vLine, fLine, ['aPos', 'aCol'],
       ['uMVP', 'uOrigin', 'uDepthBias', 'uFadeCenter', 'uFadeHalf', 'uBg', 'uAlphaMul']),
   };
   try {
     ctx.shadow = link(`attribute vec3 aPos;
+      attribute vec2 aUV;
       uniform mat4 uMVP;
       uniform vec3 uOrigin;
-      void main() { gl_Position = uMVP * vec4(aPos - uOrigin, 1.0); }`, `precision highp float;
+      varying vec2 vUV;
       void main() {
+        vUV = aUV;
+        gl_Position = uMVP * vec4(aPos - uOrigin, 1.0);
+      }`, `precision highp float;
+      varying vec2 vUV;
+      uniform sampler2D uAlbedo;
+      uniform float uAlbedoOn;
+      void main() {
+        if (uAlbedoOn > 0.5 && texture2D(uAlbedo, vUV).a < 1.0 / 255.0) discard;
         vec4 e = fract(gl_FragCoord.z * vec4(1.0, 255.0, 65025.0, 16581375.0));
         gl_FragColor = e - e.yzww * vec4(1.0 / 255.0, 1.0 / 255.0, 1.0 / 255.0, 0.0);
-      }`, ['aPos'], ['uMVP', 'uOrigin']);
+      }`, ['aPos', 'aUV'], ['uMVP', 'uOrigin', 'uAlbedo', 'uAlbedoOn']);
   } catch (e) {
     ctx.shadow = null;                                   /* no shadows on this GPU: the map still draws, unshadowed */
   }
@@ -1696,8 +1780,8 @@ function mapEnsureGL(hudCanvas, W, H) {
 function mapGLMeshBuilder() {
   const verts = [], idx = [];
   let vCount = 0;
-  const addVert = (x, y, z, nx, ny, nz, r, g, b, a, param) => {
-    verts.push(x, y, z, nx, ny, nz, r, g, b, a, param);
+  const addVert = (x, y, z, nx, ny, nz, r, g, b, a, param, u = 0, v = 0) => {
+    verts.push(x, y, z, nx, ny, nz, r, g, b, a, param, u, v);
     return vCount++;
   };
   const addTri = (p0, p1, p2, nx, ny, nz, col, a, param) => {
@@ -1730,24 +1814,25 @@ function mapGLMeshBuilder() {
   const upload = ctx => {
     if (!idx.length) return null;
     const gl = ctx.gl;
+    const stride = 13 * Float32Array.BYTES_PER_ELEMENT;
     const vbo = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
     const useUint = ctx.isGL2 || ctx.extUint;
     if (!useUint && vCount > 65536) {
       // WebGL 1 without 32-bit indices can still draw the full mesh as a triangle stream.
-      const stream = new Float32Array(idx.length * 11);
+      const stream = new Float32Array(idx.length * 13);
       for (let i = 0; i < idx.length; i++) {
-        const from = idx[i] * 11;
-        for (let j = 0; j < 11; j++) stream[i * 11 + j] = verts[from + j];
+        const from = idx[i] * 13;
+        for (let j = 0; j < 13; j++) stream[i * 13 + j] = verts[from + j];
       }
       gl.bufferData(gl.ARRAY_BUFFER, stream, gl.STATIC_DRAW);
-      return { vbo, ibo:null, count:idx.length };
+      return { vbo, ibo:null, count:idx.length, stride };
     }
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
     const ibo = gl.createBuffer();
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, useUint ? new Uint32Array(idx) : new Uint16Array(idx), gl.STATIC_DRAW);
-    return { vbo, ibo, count: idx.length, idxType: useUint ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT };
+    return { vbo, ibo, count: idx.length, idxType: useUint ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT, stride };
   };
   return { verts, idx, addVert, addTri, addQuad, upload };
 }
@@ -1774,15 +1859,16 @@ function mapGLLineBuilder() {
 function mapGLDispose(ctx, gpu) {
   if (!ctx || !gpu) return;
   const gl = ctx.gl;
-  for (const key of Object.keys(gpu)) {
-    const item = gpu[key];
-    if (Array.isArray(item)) {
-      for (const sub of item) mapGLDispose(ctx, sub);
-    } else if (item && typeof item === 'object') {
-      if (item.vbo) gl.deleteBuffer(item.vbo);
-      if (item.ibo) gl.deleteBuffer(item.ibo);
-      if (item.opaque || item.trans || item.lines || item.water) mapGLDispose(ctx, item);
-    }
+  if (ctx._shadowOwner === gpu) ctx._shadowOwner = null;
+  const dispose = item => {
+    if (!item) return;
+    if (item.vbo) gl.deleteBuffer(item.vbo);
+    if (item.ibo) gl.deleteBuffer(item.ibo);
+    if (item.tex && !Array.isArray(item.tex)) gl.deleteTexture(item.tex);
+  };
+  for (const item of Object.values(gpu)) {
+    if (Array.isArray(item)) item.forEach(dispose);
+    else dispose(item);
   }
 }
 
@@ -1792,11 +1878,12 @@ function mapGLBindMesh(ctx, buf, cam, opts = {}) {
   gl.useProgram(p);
   gl.bindBuffer(gl.ARRAY_BUFFER, buf.vbo);
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, buf.ibo);
-  const stride = 44;
+  const { stride } = buf;
   gl.enableVertexAttribArray(a.aPos); gl.vertexAttribPointer(a.aPos, 3, gl.FLOAT, false, stride, 0);
   gl.enableVertexAttribArray(a.aNorm); gl.vertexAttribPointer(a.aNorm, 3, gl.FLOAT, false, stride, 12);
   gl.enableVertexAttribArray(a.aCol); gl.vertexAttribPointer(a.aCol, 4, gl.FLOAT, false, stride, 24);
   gl.enableVertexAttribArray(a.aParam); gl.vertexAttribPointer(a.aParam, 1, gl.FLOAT, false, stride, 40);
+  if (a.aUV >= 0) { gl.enableVertexAttribArray(a.aUV); gl.vertexAttribPointer(a.aUV, 2, gl.FLOAT, false, stride, 44); }
   gl.uniformMatrix4fv(u.uMVP, false, cam.mvp);
   gl.uniform3fv(u.uOrigin, cam.origin);
   gl.uniform2fv(u.uFadeCenter, opts.fadeCenter || [0, 0]);
@@ -1831,6 +1918,42 @@ function mapGLBindMesh(ctx, buf, cam, opts = {}) {
     gl.uniformMatrix4fv(u.uShadowMVP, false, MAPV._noShadow ||= new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]));
     gl.uniform3fv(u.uShadowOrigin, [0, 0, 0]);
     gl.uniform1f(u.uShadowPush, 0);
+  }
+  const ground = opts.ground;
+  gl.uniform1f(u.uGroundOn, ground ? 1 : 0);
+  gl.uniform2fv(u.uGroundOrigin, ground ? ground.origin : [0, 0]);
+  gl.uniform2fv(u.uGroundSpan, ground ? ground.span : [1, 1]);
+  if (ground) {
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, ground.tex);
+    gl.uniform1i(u.uGround, 2);
+    gl.activeTexture(gl.TEXTURE0);
+  }
+  const groundDetail = opts.groundDetail;
+  gl.uniform1f(u.uGroundDetailOn, groundDetail ? 1 : 0);
+  if (groundDetail) {
+    gl.uniform2fv(u.uGroundDetailOrigin, groundDetail.origin);
+    gl.uniform2fv(u.uGroundDetailSpan, groundDetail.span);
+    gl.activeTexture(gl.TEXTURE5);
+    gl.bindTexture(gl.TEXTURE_2D, groundDetail.tex);
+    gl.uniform1i(u.uGroundDetail, 5);
+    gl.activeTexture(gl.TEXTURE0);
+  }
+  const albedo = opts.albedo;
+  gl.uniform1f(u.uAlbedoOn, albedo ? 1 : 0);
+  if (albedo) {
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, albedo);
+    gl.uniform1i(u.uAlbedo, 3);
+    gl.activeTexture(gl.TEXTURE0);
+  }
+  const normal = opts.normal;
+  gl.uniform1f(u.uNormalOn, normal ? 1 : 0);
+  if (normal) {
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_2D, normal);
+    gl.uniform1i(u.uNormal, 4);
+    gl.activeTexture(gl.TEXTURE0);
   }
   if (buf.ibo) gl.drawElements(gl.TRIANGLES, buf.count, buf.idxType, 0);
   else gl.drawArrays(gl.TRIANGLES, 0, buf.count);
@@ -2049,7 +2172,7 @@ function mapNearestFloor(floors, z) {
   return i;
 }
 
-function mapFloorScale() { return 75 * MAPCFG.unitScale; }
+function mapFloorScale() { return 160 * MAPCFG.unitScale; }
 
 function mapFloorElevations(local, pinZ) {
   const us = MAPCFG.unitScale;
@@ -2137,16 +2260,18 @@ function mapLocalBuildGPU(ctx, local, view, refZ = 0) {
   const opaque = mapGLMeshBuilder();
   const trans = mapGLMeshBuilder();
   const lines = mapGLLineBuilder();
+  const texBuckets = new Map();
   let fadeCenter = [0, 0], fadeHalf = [0, 0];
 
   if (!inside && local.lands?.length) {
     const size = local.cell_size || MAPCFG.cellSize, G = (local.grid || 33) - 1;
-    const [cgx, cgy] = local.cell, R = local.radius || 1, N = (2 * R + 1) * G + 1;
-    const cellOffset = size / G;
+    const [cgx, cgy] = local.cell, R = local.radius || 1;
+    let N = (2 * R + 1) * G + 1;
+    let cellOffset = size / G;
     const xOrigin = (cgx - R) * size, yOrigin = (cgy - R) * size;
-    const hts = new Float32Array(N * N).fill(NaN);
-    const wat = new Float32Array(N * N).fill(NaN);
-    const tint = MAPCFG.magic ? new Float32Array(N * N * 3).fill(-1) : null;
+    let hts = new Float32Array(N * N).fill(NaN);
+    let wat = new Float32Array(N * N).fill(NaN);
+    let tint = MAPCFG.magic ? new Float32Array(N * N * 3).fill(-1) : null;
     const centerLand = local.lands.find(l => l.gx === cgx && l.gy === cgy) || local.lands[0];
     const midSample = centerLand.h[G >> 1]?.[G >> 1] ?? refZ;
     const baseZ = Number.isFinite(midSample) ? midSample : refZ;
@@ -2180,6 +2305,15 @@ function mapLocalBuildGPU(ctx, local, view, refZ = 0) {
       if (hts[i] > maxH) maxH = hts[i];
     }
     const spanH = Math.max(400, maxH - minH);
+    const cells = N - 1;
+    const refine = cells * 4 + 1 <= 420 ? 4 : cells * 2 + 1 <= 420 ? 2 : 1;
+    if (refine > 1) {
+      hts = mapRefineSamples(hts, N, refine, 1);
+      wat = mapRefineSamples(wat, N, refine, 1);
+      if (tint) tint = mapRefineSamples(tint, N, refine, 3);
+      cellOffset /= refine;
+      N = (N - 1) * refine + 1;
+    }
     const vIdx = new Int32Array(N * N).fill(-1);
     const span2 = cellOffset * 2;
     for (let r = 0; r < N; r++) {
@@ -2198,6 +2332,7 @@ function mapLocalBuildGPU(ctx, local, view, refZ = 0) {
         const own = tint && tint[i * 3] >= 0 ? [tint[i * 3], tint[i * 3 + 1], tint[i * 3 + 2]] : null;
         if (h < w) {
           col = own ? (() => { const wc = mapWaterRGB(w - h); return [own[0] * .45 + wc[0] * .55, own[1] * .45 + wc[1] * .55, own[2] * .45 + wc[2] * .55]; })() : bedCol;
+          param = 0;
         } else if (own) {
           col = own;
           param = h - (Number.isFinite(w) ? w : 0);
@@ -2232,8 +2367,8 @@ function mapLocalBuildGPU(ctx, local, view, refZ = 0) {
               trans.addQuad(p0, p1, p2, p3, 0, 0, 1, wc, 0.62, MAP_WATER_PARAM);
             } else trans.addQuad(p0, p1, p2, p3, 0, 0, 1, waterCol, 0.72, -1);
             if (hts[a] >= w || hts[b] >= w || hts[d] >= w || hts[e] >= w) {
-              if ((hts[a] < w) !== (hts[b] < w)) lines.addSeg(p0, p1, softCol, 0.42);
-              if ((hts[a] < w) !== (hts[d] < w)) lines.addSeg(p0, p3, softCol, 0.42);
+              if ((hts[a] < w) !== (hts[b] < w)) lines.addSeg(p0, p1, [0.25, 0.28, 0.30], 0.35);
+              if ((hts[a] < w) !== (hts[d] < w)) lines.addSeg(p0, p3, [0.25, 0.28, 0.30], 0.35);
             }
           }
         }
@@ -2266,7 +2401,7 @@ function mapLocalBuildGPU(ctx, local, view, refZ = 0) {
     const isDoor = kind === 'door', isProp = kind === 'prop', isRock = kind === 'rock', isTree = kind === 'tree', isRoad = kind === 'road';
     const structure = !isDoor && !isProp && !isRock && !isTree && !isRoad;
     if (inside) {
-      mapInteriorObject(opaque, lines, source, o, view.bands, cs, sn, structure);
+      mapInteriorObject(opaque, lines, source, o, view.bands, cs, sn, structure, texBuckets);
       continue;
     }
     const sat = structure ? MAPCFG.buildSat : undefined;
@@ -2288,84 +2423,65 @@ function mapLocalBuildGPU(ctx, local, view, refZ = 0) {
 
     if (!inside) {
       const P = (a, b, h) => [x + a * cs + b * sn, y - a * sn + b * cs, h];
-      const mesh = !isTree && !isDoor ? mapMeshOf(source) : null;
+      const mesh = !isDoor ? mapMeshOf(source) : null;
       if (mesh) {
         const sat = isRoad ? undefined : MAPCFG.buildSat;
         const cols = mesh.cols.map(c => MAPCFG.magic ? mapGradeRGB(c[0], c[1], c[2], sat) : (structure ? floorMidC : tintC));
-        const pos = mesh.pos, tri = mesh.tri, part = mesh.part, fallback = cols[0] || floorMidC;
+        const { pos, tri, part, uv } = mesh, fallback = cols[0] || floorMidC;
         const Q = i => [x + pos[i * 3] * cs + pos[i * 3 + 1] * sn, y - pos[i * 3] * sn + pos[i * 3 + 1] * cs, z + pos[i * 3 + 2] * scale];
         for (let t = 0; t < part.length; t++) {
-          const p0 = Q(tri[t * 3]), p1 = Q(tri[t * 3 + 1]), p2 = Q(tri[t * 3 + 2]);
+          const i0 = tri[t * 3], i1 = tri[t * 3 + 1], i2 = tri[t * 3 + 2];
+          const p0 = Q(i0), p1 = Q(i1), p2 = Q(i2);
           const ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
           const vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
           let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
           const len = Math.hypot(nx, ny, nz);
           if (len < 1e-6) continue;
-          if (nz < 0) { nx = -nx; ny = -ny; nz = -nz; }   /* winding is not trusted: every face is lit from above */
-          opaque.addTri(p0, p1, p2, nx / len, ny / len, nz / len, cols[part[t]] || fallback, 1, isRoad ? -1 : -1);
+          nx /= len; ny /= len; nz /= len;
+          const material = part[t], col = cols[material] || fallback;
+          const path = uv && mesh.tp[material];
+          const dest = path ? mapTexBuilder(texBuckets, path, mesh.np[material]) : opaque;
+          const put = (p, i) => dest.addVert(p[0], p[1], p[2], nx, ny, nz,
+            col[0], col[1], col[2], 1, -1, uv?.[i * 2] ?? 0, uv?.[i * 2 + 1] ?? 0);
+          dest.idx.push(put(p0, i0), put(p1, i1), put(p2, i2));
         }
         continue;
       }
-      if (isTree || isRock) {
-        const cx0 = (bounds[0] + bounds[2]) * 0.5, cy0 = (bounds[1] + bounds[3]) * 0.5;
-        const rawRx = Math.max(18 * us, Math.abs(bounds[2] - bounds[0]) * 0.42);
-        const rawRy = Math.max(18 * us, Math.abs(bounds[3] - bounds[1]) * 0.42);
-        const rx = isTree ? Math.min(180 * us / Math.max(0.1, scale), rawRx) : rawRx;
-        const ry = isTree ? Math.min(180 * us / Math.max(0.1, scale), rawRy) : rawRy;
-        const hBot = z + Math.max(isTree ? 0 : bounds[4], bounds[4]) * scale;
-        const hTop = z + (isTree ? Math.min(130 * us, Math.max(36 * us, bh * 0.30)) : Math.min(260 * us, Math.max(24 * us, bh * 0.55))) * scale;
-        const centerTop = P(cx0, cy0, hTop);
-        const ring = [];
-        for (let k = 0; k < 8; k++) {
-          const ang = (k * Math.PI) / 4;
-          ring.push(P(cx0 + Math.cos(ang) * rx, cy0 + Math.sin(ang) * ry, hBot + 10 * us));
-        }
-        const mCol = own || (isTree ? treeC : rockC), mAlpha = isTree ? (own ? 0.5 : 0.34) : 0.55;
-        for (let k = 0; k < 8; k++) trans.addTri(ring[k], ring[(k + 1) % 8], centerTop, null, null, null, mCol, mAlpha, -1);
-        continue;
+      if (!source?.ext) continue;
+      const target = isProp ? trans : opaque;
+      const alpha = isDoor ? 0.90 : isProp ? 0.42 : 0.95;
+      const roofCol = isDoor ? edgeC : ownRoof ? ownRoof : isProp ? tintC : floorMidC;
+      const wallCol = isDoor ? tintC : ownWall ? ownWall : tintC;
+
+      for (const [a, b, c, d, hi] of source.ext.roofs) {
+        const wz = z + hi * scale;
+        target.addQuad(P(a, b, wz), P(c, b, wz), P(c, d, wz), P(a, d, wz), 0, 0, 1, roofCol, alpha, -1);
       }
-
-      const target = (isProp || isRoad) ? trans : opaque;
-      const alpha = isDoor ? 0.90 : isRoad ? 0.28 : isProp ? 0.42 : 0.95;
-      const roofCol = isDoor ? edgeC : isRoad ? hiC : ownRoof ? ownRoof : isProp ? tintC : floorMidC;
-      const wallCol = isDoor ? tintC : isRoad ? hiC : ownWall ? ownWall : isProp ? tintC : tintC;
-
-      if (source && source.ext) {
-        for (const [a, b, c, d, hi] of source.ext.roofs) {
-          const wz = z + hi * scale;
-          target.addQuad(P(a, b, wz), P(c, b, wz), P(c, d, wz), P(a, d, wz), 0, 0, 1, roofCol, alpha, -1);
-        }
-        if (!isRoad) for (const [ax, ay, bx, by, lo, hi, nx, ny] of source.ext.walls) {
-          const wLo = z + lo * scale, wHi = z + hi * scale;
-          const rnx = nx * cs + ny * sn, rny = -nx * sn + ny * cs;
-          const nLen = Math.hypot(rnx, rny) || 1;
-          target.addQuad(P(ax, ay, wLo), P(bx, by, wLo), P(bx, by, wHi), P(ax, ay, wHi), rnx / nLen, rny / nLen, 0, wallCol, alpha, -1);
-        }
-        if (!isProp && !isRoad) {
-          for (const [ax, ay, az, bx, by, bz] of source.ext.edges) {
-            lines.addSeg(P(ax, ay, z + az * scale), P(bx, by, z + bz * scale), edgeC, isDoor ? 0.62 : 0.48);
-          }
-        }
-      } else {
-        const [a, b, c, d, lo, hi] = bounds;
-        const wLo = z + lo * scale, wHi = z + (isProp ? Math.min(hi, lo + 48 * us) : hi) * scale;
-        const q0 = P(a, b, wLo), q1 = P(c, b, wLo), q2 = P(c, d, wLo), q3 = P(a, d, wLo);
-        const r0 = P(a, b, wHi), r1 = P(c, b, wHi), r2 = P(c, d, wHi), r3 = P(a, d, wHi);
-        target.addQuad(r0, r1, r2, r3, 0, 0, 1, roofCol, alpha, -1);
-        target.addQuad(q0, q1, r1, r0, null, null, null, wallCol, alpha, -1);
-        target.addQuad(q1, q2, r2, r1, null, null, null, wallCol, alpha, -1);
-        target.addQuad(q2, q3, r3, r2, null, null, null, wallCol, alpha, -1);
-        target.addQuad(q3, q0, r0, r3, null, null, null, wallCol, alpha, -1);
-        if (isDoor) lines.addRect(r0, r1, r2, r3, edgeC, 0.7);
+      if (!isRoad) for (const [ax, ay, bx, by, lo, hi, nx, ny] of source.ext.walls) {
+        const wLo = z + lo * scale, wHi = z + hi * scale;
+        const rnx = nx * cs + ny * sn, rny = -nx * sn + ny * cs;
+        const nLen = Math.hypot(rnx, rny) || 1;
+        target.addQuad(P(ax, ay, wLo), P(bx, by, wLo), P(bx, by, wHi), P(ax, ay, wHi), rnx / nLen, rny / nLen, 0, wallCol, alpha, -1);
+      }
+      if (!isProp && !isRoad) for (const [ax, ay, az, bx, by, bz] of source.ext.edges) {
+        lines.addSeg(P(ax, ay, z + az * scale), P(bx, by, z + bz * scale), edgeC, isDoor ? 0.62 : 0.48);
       }
       continue;
     }
 
   }
 
+  let bounds = mapVertBounds(opaque.verts);
+  const tex = [];
+  for (const { path, normalPath, mesh } of texBuckets.values()) {
+    const buf = mesh.upload(ctx);
+    if (!buf) continue;
+    bounds = mapVertBounds(mesh.verts, bounds);
+    tex.push(Object.assign(buf, { path, normalPath }));
+  }
   return {
     ctx,
-    bounds: mapVertBounds(opaque.verts),
+    bounds,
     opaque: opaque.upload(ctx),
     trans: trans.upload(ctx),
     lines: lines.upload(ctx),
@@ -2373,6 +2489,8 @@ function mapLocalBuildGPU(ctx, local, view, refZ = 0) {
     fadeCenter,
     fadeHalf,
     districts: district ? [...district.used] : [],
+    ground: inside ? null : mapGroundAtlas(ctx, local),
+    tex,
   };
 }
 
@@ -2418,6 +2536,7 @@ function mapDrawLocal(cv, ctx, g, W, H, dpr, pin, mini = false) {
     const bg = mapParseBg(inside ? mapInteriorBg() : MAPCFG.bg);
     const edgeC = mapColorNorm(MAPCFG.edge);
     const inkC = mapColorNorm(MAPCFG.ink);
+    if (!inside) gpu.groundDetail = mapGroundDetail(ctx, local, gpu.groundDetail);
     const meshOpts = {
       fadeCenter: gpu.fadeCenter,
       fadeHalf: gpu.fadeHalf,
@@ -2428,10 +2547,13 @@ function mapDrawLocal(cv, ctx, g, W, H, dpr, pin, mini = false) {
       gridCol: [edgeC[0], edgeC[1], edgeC[2], 0.14],
       waveScale: 1 / (256 * us),
       shadow,
+      ground: gpu.ground,
+      groundDetail: gpu.groundDetail,
     };
     gl.disable(gl.BLEND);
     gl.depthMask(true);
     mapGLBindMesh(ctx, gpu.opaque, cam, meshOpts);
+    mapDrawAlbedo(ctx, gpu, cam, meshOpts);
 
     if (gpu.lines) {
       gl.enable(gl.BLEND);
@@ -2549,7 +2671,7 @@ function mapDrawLocal(cv, ctx, g, W, H, dpr, pin, mini = false) {
 function mapWorldBuildGPU(ctx, terrain, unit, relief, seaLevel, toR) {
   const { hdr, heights } = terrain;
   const W0 = hdr.width, H0 = hdr.height;
-  const step = Math.max(1, Math.ceil(Math.max(W0, H0) / 560));
+  const step = Math.max(1, Math.ceil(Math.max(W0, H0) / 1800));
   const cols = Math.floor((W0 - 1) / step) + 1;
   const rows = Math.floor((H0 - 1) / step) + 1;
   const n = cols * rows;
@@ -2566,9 +2688,7 @@ function mapWorldBuildGPU(ctx, terrain, unit, relief, seaLevel, toR) {
       const i = r * cols + c;
       const raw = heights[gy * W0 + gx];
       if (raw === -32768) {
-        wet[i] = 1;
         elev[i] = seaLevel;
-        depth[i] = 900;
         continue;
       }
       const floor = raw * hdr.scale;
@@ -2584,21 +2704,7 @@ function mapWorldBuildGPU(ctx, terrain, unit, relief, seaLevel, toR) {
     }
   }
 
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      const i = r * cols + c;
-      if (wet[i]) { smooth[i] = elev[i]; continue; }
-      let acc = elev[i] * 2, w = 2;
-      for (const [dc, dr] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
-        const nc = c + dc, nr = r + dr;
-        if (nc >= 0 && nc < cols && nr >= 0 && nr < rows && !wet[nr * cols + nc]) {
-          acc += elev[nr * cols + nc];
-          w += 1;
-        }
-      }
-      smooth[i] = acc / w;
-    }
-  }
+  smooth.set(elev);
 
   const [low, middle, high] = MAPCFG.ramp.map(mapColorNorm);
   const water = mapColorNorm(MAPCFG.water);
@@ -2647,7 +2753,7 @@ function mapWorldBuildGPU(ctx, terrain, unit, relief, seaLevel, toR) {
           const cc = Math.min(cgrid.width - 1, Math.floor(Math.min(W0 - 1, c * step) * cRatio));
           const cr = Math.min(cgrid.height - 1, Math.floor(Math.min(H0 - 1, r * step) * cRatio));
           const o = (cr * cgrid.width + cc) * 3;
-          if (tints[o] || tints[o + 1] || tints[o + 2]) col = mapGradeRGB(tints[o], tints[o + 1], tints[o + 2]);
+          if (tints[o] || tints[o + 1] || tints[o + 2]) col = [tints[o] / 255, tints[o + 1] / 255, tints[o + 2] / 255];
         }
         mb.addVert(
           px, py, h * relief,
@@ -2670,7 +2776,7 @@ function mapWorldBuildGPU(ctx, terrain, unit, relief, seaLevel, toR) {
     return smooth[r * cols + c];
   };
   const lb = mapGLLineBuilder();
-  const roadCol = mapColorNorm(MAPCFG.hi);
+  const roadCol = [0.34, 0.30, 0.24];
   for (const [x, y, angle, width, length] of hdr.roads || []) {
     const [rx, ry] = toR(x, y);
     const across = width > length;
@@ -2720,7 +2826,7 @@ function mapDrawWorld3D(cv, ctx, g, W, H, dpr, pin) {
     gl.depthMask(true);
     mapGLBindMesh(ctx, gpu.mesh, cam, {
       fadeCenter: gpu.fadeCenter,
-      fadeHalf: gpu.fadeHalf,
+      fadeHalf: [0, 0],
       bg,
       contourStep: 520,
       contourCol: [ink[0], ink[1], ink[2], MAPCFG.magic ? 0.09 : 0.16],
@@ -3214,8 +3320,9 @@ function map2dDrawWorld(g, W, H, dpr) {
   for (const { m, x, y, hot } of shown) {
     if (hot || m.visible || M2.zoom.world > 2.2) label(g, x + iconSize * .62, y + 4 * dpr, m.name, 10.5, hot ? MAP_RGBA(MAPCFG.hi, 1) : MAPCFG.label, hot);
   }
-  if (wp) { const [x, y] = T(wp.x, wp.y); mapArrow(g, x, y, wp.heading || 0, dpr * .95, wp.stale ? MAPCFG.dim : MAP_RGBA(MAPCFG.hi, 1)); }
+  if (wp) { const [x, y] = T(wp.x, wp.y); mapArrow(g, x, y, wp.heading || 0, dpr * 1.15, wp.stale ? MAPCFG.dim : MAP_RGBA(MAPCFG.hi, 1)); }
   mapScale(g, W, 40 * dpr, dpr, img.cell / img.cpc / s);
+  map2dNorth(g, dpr);
 }
 
 function map2dDrawLocal(g, W, H, dpr) {
@@ -3242,11 +3349,13 @@ function map2dDrawLocal(g, W, H, dpr) {
     const shadow = mapGLShadow(ctx, gpu);
     const bg = mapBeginGL(ctx, W, H, map2dHex(M2.back || mapParseBg(MAPCFG.bg)));
     const cam = map2dCamera(W, H, cx, cy, view ? view.floors[view.current] : pin.z || 0, k);
+    if (!inside) gpu.groundDetail = mapGroundDetail(ctx, local, gpu.groundDetail);
     const opts = { fadeCenter: gpu.fadeCenter, fadeHalf: gpu.fadeHalf, bg, contourStep: inside ? 0 : 180 * us,
       contourCol: [inkC[0], inkC[1], inkC[2], .1], interior: inside,
-      waveScale: 1 / (256 * us), shadow };
+      waveScale: 1 / (256 * us), shadow, ground: gpu.ground, groundDetail: gpu.groundDetail };
     gl.disable(gl.BLEND); gl.depthMask(true);
     mapGLBindMesh(ctx, gpu.opaque, cam, opts);
+    mapDrawAlbedo(ctx, gpu, cam, opts);
     if (inside && gpu.lines) {
       gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
       mapGLBindLines(ctx, gpu.lines, cam, { depthBias: 0.00002, fadeCenter: gpu.fadeCenter, fadeHalf: gpu.fadeHalf, bg });
@@ -3300,13 +3409,14 @@ function map2dDrawLocal(g, W, H, dpr) {
     const hostile = a.hostile || (a.disposition != null && a.disposition <= 0);
     const color = a.dead ? MAPCFG.dim : hostile ? MAPCFG.bad : a.creature ? MAPCFG.neon : MAP_RGBA(HI, 1);
     g.fillStyle = color; g.strokeStyle = MAP_RGBA(MAPCFG.ink, .9); g.lineWidth = dpr;
-    g.beginPath(); g.arc(x, y, 3.6 * dpr, 0, Math.PI * 2); g.fill(); g.stroke();
+    g.beginPath(); g.arc(x, y, 5.2 * dpr, 0, Math.PI * 2); g.fill(); g.stroke();
     if (!a.creature && a.name && M2.zoom.local >= 1.4) label(g, x + 7 * dpr, y - 3 * dpr, a.name, 10, color);
   }
   const [px, py] = T(pin.x, pin.y);
-  mapArrow(g, px, py, pin.heading || 0, dpr * (inside ? .78 : .95), MAP_RGBA(HI, 1), inside);
+  mapArrow(g, px, py, pin.heading || 0, dpr * (inside ? .95 : 1.15), MAP_RGBA(HI, 1), inside);
   if (MAPCFG.magic && !inside) mapDistrictKey(g, W, H - 50 * dpr, dpr, (gpu || M2.list)?.districts);
   mapScale(g, W, 40 * dpr, dpr, 1 / k);
+  map2dNorth(g, dpr);
 }
 
 function map2dFrame() {
@@ -3371,7 +3481,7 @@ function map2dZoom(factor, mx, my) {
 function map2dBind(cv) {
   if (M2.bound) return;
   M2.bound = true;
-  const dprOf = () => Math.min(2, window.devicePixelRatio || 1);
+  const dprOf = () => Math.min(3, window.devicePixelRatio || 1);
   cv.addEventListener('pointerdown', e => {
     const c = M2.center[M2.view];
     M2.drag = { x:e.clientX, y:e.clientY, c:c ? [...c] : null, moved:false };
@@ -3420,6 +3530,7 @@ function mapLight() {
   return MAPV._light ||= Object.assign({ sun:[1.06, 1.01, 0.93], sky:[0.50, 0.52, 0.56], fill:[0.10, 0.10, 0.10] }, MAPCFG.light || {});
 }
 
+/* The model's quantized positions, corner indices, UVs and per-triangle materials. */
 function mapMeshOf(source) {
   if (!source || !source.m) return null;
   if (source._mesh !== undefined) return source._mesh;
@@ -3436,7 +3547,13 @@ function mapMeshOf(source) {
   const nt = Math.min((ib.length / 6) | 0, pb.length), tri = new Uint16Array(nt * 3), part = new Uint8Array(nt);
   for (let i = 0; i < nt * 3; i++) tri[i] = u16(ib, i * 2);
   for (let i = 0; i < nt; i++) part[i] = pb.charCodeAt(i);
-  return (source._mesh = nt ? { pos, tri, part, cols: m.c || [] } : null);
+  let uv = null;
+  if (m.uv) {
+    const s = atob(m.uv), bytes = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i);
+    if (bytes.length >= nv * 8) uv = new Float32Array(bytes.buffer, bytes.byteOffset, nv * 2);
+  }
+  return (source._mesh = nt ? { pos, tri, part, cols: m.c || [], uv, tp: m.tp || [], np: m.np || [] } : null);
 }
 
 /* The 2D map's camera: straight down, no perspective, north up; k = pixels per game unit. */
@@ -3451,8 +3568,9 @@ function map2dHex(c) {
 
 /* Draw sun shadows once per scene rebuild over the cutaway or the faded exterior area. */
 function mapGLShadow(ctx, gpu) {
-  if (!ctx || !ctx.shadow || !gpu || !gpu.opaque || !gpu.bounds || (!gpu.interior && !gpu.fadeHalf?.[0])) return null;
-  if (gpu._shadow && ctx._shadowOwner === gpu) return gpu._shadow;
+  if (!ctx || !ctx.shadow || !gpu?.bounds || (!gpu.interior && !gpu.fadeHalf?.[0])) return null;
+  const albedoGen = ctx._albedoGen || 0;
+  if (gpu._shadow?.albedoGen === albedoGen && ctx._shadowOwner === gpu) return gpu._shadow;
   const gl = ctx.gl, N = 2048;                       /* 2048²: about 10 cm a texel over a town */
   if (!ctx._shadowFbo) {
     const tex = gl.createTexture();
@@ -3507,29 +3625,40 @@ function mapGLShadow(ctx, gpu) {
   gl.useProgram(p);
   gl.uniformMatrix4fv(U.uMVP, false, mvp);
   gl.uniform3fv(U.uOrigin, o);
-  /* only the position stream: other attributes may still point at a rebuilt scene's deleted buffers */
-  for (let i = 0, n = gl.getParameter(gl.MAX_VERTEX_ATTRIBS); i < n; i++) if (i !== a.aPos) gl.disableVertexAttribArray(i);
-  for (const buf of [gpu.opaque]) {
+  gl.uniform1i(U.uAlbedo, 3);
+  gl.activeTexture(gl.TEXTURE3);
+  for (let i = 0, n = gl.getParameter(gl.MAX_VERTEX_ATTRIBS); i < n; i++) {
+    if (i !== a.aPos && i !== a.aUV) gl.disableVertexAttribArray(i);
+  }
+  for (const buf of [gpu.opaque, ...(gpu.tex || [])]) {
+    if (!buf) continue;
+    const albedo = buf.path && ctx._textures?.get(buf.path)?.tex;
+    if (!albedo && mapIsTreeBillboard(buf.path)) continue;
+    gl.bindTexture(gl.TEXTURE_2D, albedo || null);
+    gl.uniform1f(U.uAlbedoOn, albedo ? 1 : 0);
     gl.bindBuffer(gl.ARRAY_BUFFER, buf.vbo);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, buf.ibo);
     gl.enableVertexAttribArray(a.aPos);
-    gl.vertexAttribPointer(a.aPos, 3, gl.FLOAT, false, 44, 0);
+    gl.vertexAttribPointer(a.aPos, 3, gl.FLOAT, false, buf.stride, 0);
+    gl.enableVertexAttribArray(a.aUV);
+    gl.vertexAttribPointer(a.aUV, 2, gl.FLOAT, false, buf.stride, 44);
     if (buf.ibo) gl.drawElements(gl.TRIANGLES, buf.count, buf.idxType, 0);
     else gl.drawArrays(gl.TRIANGLES, 0, buf.count);
   }
+  gl.activeTexture(gl.TEXTURE0);
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   gl.depthFunc(gl.LEQUAL);
   const texel = 2 * hw / N;                              /* world units per shadow-map texel */
   ctx._shadowOwner = gpu;
-  gpu._shadow = { mvp, origin: o, texel: 1 / N, bias: (texel * 1.5) / (2 * hd), push: texel * 1.2 };
+  gpu._shadow = { mvp, origin: o, texel: 1 / N, bias: (texel * 1.5) / (2 * hd), push: texel * 1.2, albedoGen };
   return gpu._shadow;
 }
 
-/* The scene's extent [x0, y0, z0, x1, y1, z1] from a mesh builder's vertices (11 floats each). */
-function mapVertBounds(verts) {
-  if (!verts.length) return null;
-  const b = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
-  for (let i = 0; i < verts.length; i += 11) {
+/* The scene's extent [x0, y0, z0, x1, y1, z1] from a mesh builder's vertices. */
+function mapVertBounds(verts, b = null) {
+  if (!verts.length) return b;
+  b ||= [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < verts.length; i += 13) {
     const x = verts[i], y = verts[i + 1], z = verts[i + 2];
     if (x < b[0]) b[0] = x; if (x > b[3]) b[3] = x;
     if (y < b[1]) b[1] = y; if (y > b[4]) b[4] = y;
@@ -3570,7 +3699,7 @@ function mapClipZ(pts, top, bot) {
       if (ia) out.push(a);
       if (ia !== ib && a[2] !== plane && b[2] !== plane) {
         const t = (plane - a[2]) / (b[2] - a[2]);
-        const p = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, plane];
+        const p = a.map((v, i) => i === 2 ? plane : v + (b[i] - v) * t);
         out.push(p);
         if (trace) hits.push(p);
       }
@@ -3592,7 +3721,7 @@ function mapInteriorRim(target, a, b, width, us, color) {
     [b[0] - nx, b[1] - ny, z], [a[0] - nx, a[1] - ny, z], 0, 0, 1, color, 1, -3);
 }
 
-function mapInteriorObject(target, lines, source, object, bands, cs, sn, structure) {
+function mapInteriorObject(target, lines, source, object, bands, cs, sn, structure, texBuckets) {
   if (!source) return;
   const [x, y, z, , scale] = object, us = MAPCFG.unitScale;
   const grade = c => mapGradeRGB(c[0], c[1], c[2], structure ? MAPCFG.buildSat : undefined, true);
@@ -3620,7 +3749,7 @@ function mapInteriorObject(target, lines, source, object, bands, cs, sn, structu
     }
     return;
   }
-  const { pos, tri, part } = mesh, cols = mesh.cols.map(grade);
+  const { pos, tri, part, uv } = mesh, cols = mesh.cols.map(grade);
   const modelBottom = z + source.m.bb[2] * scale, modelTop = z + source.m.bb[5] * scale;
   const visibleBands = bands.filter(({ bottom, top, level }) => {
     if (modelTop < bottom || modelBottom > top) return false;
@@ -3631,7 +3760,7 @@ function mapInteriorObject(target, lines, source, object, bands, cs, sn, structu
   if (!visibleBands.length) return;
   const points = Array.from({ length: pos.length / 3 }, (_, j) => {
     const a = pos[j * 3], b = pos[j * 3 + 1];
-    return [x + a * cs + b * sn, y - a * sn + b * cs, z + pos[j * 3 + 2] * scale];
+    return [x + a * cs + b * sn, y - a * sn + b * cs, z + pos[j * 3 + 2] * scale, uv?.[j * 2] ?? 0, uv?.[j * 2 + 1] ?? 0];
   });
   const rim = [0.095, 0.095, 0.095];
   for (const { lift, top, bottom, light } of visibleBands) {
@@ -3647,14 +3776,17 @@ function mapInteriorObject(target, lines, source, object, bands, cs, sn, structu
       const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
       const len = Math.hypot(nx, ny, nz);
       if (len < 1e-6) continue;
-      const norm = (nz < 0 ? -1 : 1) / len, col = palette[part[t]] || defaultColor;
-      const emit = (a, b, c) => target.addTri(raised(a), raised(b), raised(c), nx * norm, ny * norm, nz * norm, col, 1, -1);
-      if (zMax <= top && zMin >= bottom) {
-        emit(p0, p1, p2);
-        continue;
+      const material = part[t], col = palette[material] || defaultColor;
+      const norm = (nz < 0 ? -1 : 1) / len;
+      const path = uv && mesh.tp[material];
+      const dest = path ? mapTexBuilder(texBuckets, path, mesh.np[material]) : target;
+      const corners = [p0, p1, p2];
+      const { pts, cut } = zMax <= top && zMin >= bottom ? { pts: corners } : mapClipZ(corners, top, bottom);
+      if (pts.length >= 3) {
+        const indices = pts.map(([px, py, pz, u, v]) => dest.addVert(px, py, pz + lift,
+          nx * norm, ny * norm, nz * norm, col[0], col[1], col[2], path ? light : 1, -1, u, v));
+        for (let k = 1; k + 1 < indices.length; k++) dest.idx.push(indices[0], indices[k], indices[k + 1]);
       }
-      const { pts, cut } = mapClipZ([p0, p1, p2], top, bottom);
-      for (let k = 1; k + 1 < pts.length; k++) emit(pts[0], pts[k], pts[k + 1]);
       if (cut) {
         const a = raised(cut[0]), b = raised(cut[1]);
         mapInteriorRim(target, a, b, (structure ? 7 : 3) * us, us, ink);
@@ -3706,6 +3838,220 @@ function mapInteriorFit(bounds, W, H, tilt = null) {
 
 function mapLocalTilt(inside) {
   return inside ? Math.min(1.5, MAPV.tilt + .14) : MAPV.tilt;
+}
+
+function mapIsTreeBillboard(path) {
+  return typeof path === 'string' && path.toLowerCase().startsWith('textures\\trees\\billboards\\');
+}
+
+function mapIsFin(p0, p1, p2) {
+  const xs = [p0[0], p1[0], p2[0]], ys = [p0[1], p1[1], p2[1]], zs = [p0[2], p1[2], p2[2]];
+  const w = Math.hypot(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
+  const h = Math.max(...zs) - Math.min(...zs);
+  return h > 500 && w < 220;
+}
+
+function mapRefineSamples(src, N, factor, channels) {
+  const M = (N - 1) * factor + 1, dst = new Float32Array(M * M * channels);
+  const sample = (r, c, k) => src[(r * N + c) * channels + k];
+  for (let r = 0; r < M; r++) {
+    const rf = r / factor, r0 = Math.min(N - 2, Math.floor(rf)), ty = rf - r0, r1 = r0 + 1;
+    for (let c = 0; c < M; c++) {
+      const cf = c / factor, c0 = Math.min(N - 2, Math.floor(cf)), tx = cf - c0, c1 = c0 + 1;
+      for (let k = 0; k < channels; k++) {
+        const a = sample(r0, c0, k), b = sample(r0, c1, k), d = sample(r1, c0, k), e = sample(r1, c1, k);
+        dst[(r * M + c) * channels + k] = [a, b, d, e].some(v => Number.isNaN(v))
+          ? NaN : a * (1 - tx) * (1 - ty) + b * tx * (1 - ty) + d * (1 - tx) * ty + e * tx * ty;
+      }
+    }
+  }
+  return dst;
+}
+
+function mapGroundAtlas(ctx, local) {
+  const lands = (local.lands || []).filter(l => l.tex && l.tex_n);
+  if (!lands.length || !ctx) return null;
+  const nTex = lands[0].tex_n | 0;
+  const R = local.radius || 2, cells = 2 * R + 1, [cgx, cgy] = local.cell;
+  const size = local.cell_size || 4096, atlasN = cells * nTex;
+  const rgba = new Uint8Array(atlasN * atlasN * 4);
+  for (let i = 0; i < rgba.length; i += 4) { rgba[i] = 118; rgba[i + 1] = 108; rgba[i + 2] = 90; rgba[i + 3] = 255; }
+  for (const land of lands) {
+    let raw;
+    try { raw = Uint8Array.from(atob(land.tex), ch => ch.charCodeAt(0)); } catch (e) { continue; }
+    const ox = (land.gx - (cgx - R)) * nTex, oy = (land.gy - (cgy - R)) * nTex;
+    if (ox < 0 || oy < 0 || ox + nTex > atlasN || oy + nTex > atlasN || raw.length < nTex * nTex * 3) continue;
+    for (let r = 0; r < nTex; r++) {
+      for (let c = 0; c < nTex; c++) {
+        const s = (r * nTex + c) * 3, d = ((oy + r) * atlasN + ox + c) * 4;
+        rgba[d] = raw[s]; rgba[d + 1] = raw[s + 1]; rgba[d + 2] = raw[s + 2]; rgba[d + 3] = 255;
+      }
+    }
+  }
+  const gl = ctx.gl, tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, atlasN, atlasN, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+  gl.bindTexture(gl.TEXTURE_2D, null);
+  return { tex, origin: [(cgx - R) * size, (cgy - R) * size], span: [cells * size, cells * size] };
+}
+
+function mapGroundDetail(ctx, local, detail) {
+  const n = local.ground_detail_n;
+  if (n !== 512 || !local.lands?.length || !local.cell) return null;
+  const [cx, cy] = local.cell, gl = ctx.gl;
+  let queue = local._groundDetailQueue;
+  if (!queue) {
+    const tiles = local.lands
+      .filter(({ gx, gy }) => Math.abs(gx - cx) <= 1 && Math.abs(gy - cy) <= 1)
+      .map(({ gx, gy }) => ({ gx, gy, distance: (gx - cx) ** 2 + (gy - cy) ** 2 }));
+    tiles.sort((a, b) => a.distance - b.distance);
+    queue = local._groundDetailQueue = { tiles, next: 0 };
+  }
+  MAPV._groundLoads ||= 0;
+  while (queue.next < queue.tiles.length && MAPV._groundLoads < 2) {
+    const tile = queue.tiles[queue.next++];
+    const params = new URLSearchParams({ w: local.world || '', x: tile.gx, y: tile.gy });
+    MAPV._groundLoads++;
+    mapGet(MAP_API + '/ground?' + params, true).then(buffer => {
+      if (MAPV.local !== local || buffer.byteLength !== n * n * 3) return;
+      const rgb = new Uint8Array(buffer), rgba = new Uint8Array(n * n * 4);
+      for (let src = 0, dst = 0; src < rgb.length; src += 3, dst += 4) {
+        rgba[dst] = rgb[src]; rgba[dst + 1] = rgb[src + 1]; rgba[dst + 2] = rgb[src + 2]; rgba[dst + 3] = 255;
+      }
+      tile.rgba = rgba;
+    }).catch(() => {}).finally(() => { MAPV._groundLoads--; mapKick(); });
+  }
+  const arrived = queue.tiles.filter(tile => tile.rgba && !detail?.uploaded.has(tile));
+  if (!arrived.length) return detail;
+  if (!detail) {
+    const tex = gl.createTexture(), size = local.cell_size || MAPCFG.cellSize;
+    if (!tex) return null;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, n * 3, n * 3, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    detail = { tex, origin: [(cx - 1) * size, (cy - 1) * size], span: [3 * size, 3 * size], uploaded: new Set() };
+  } else gl.bindTexture(gl.TEXTURE_2D, detail.tex);
+  for (const tile of arrived) {
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, (tile.gx - cx + 1) * n, (tile.gy - cy + 1) * n, n, n, gl.RGBA, gl.UNSIGNED_BYTE, tile.rgba);
+    detail.uploaded.add(tile);
+  }
+  gl.bindTexture(gl.TEXTURE_2D, null);
+  return detail;
+}
+
+function map2dNorth(g, dpr) {
+  const x = 30 * dpr, y = 38 * dpr;
+  g.strokeStyle = MAP_RGBA(MAPCFG.tint, .75); g.lineWidth = 1.5 * dpr;
+  g.beginPath(); g.arc(x, y, 14 * dpr, 0, Math.PI * 2); g.stroke();
+  g.fillStyle = MAP_RGBA(MAPCFG.hi, 1);
+  g.beginPath(); g.moveTo(x, y - 10 * dpr); g.lineTo(x + 4.5 * dpr, y + 5 * dpr); g.lineTo(x, y + 2 * dpr); g.lineTo(x - 4.5 * dpr, y + 5 * dpr); g.closePath(); g.fill();
+  mapLabel(g, 'N', x - 4 * dpr, y - 18 * dpr, dpr, MAP_RGBA(MAPCFG.hi, 1), 10);
+}
+
+function mapAlbedoTex(ctx, path, castsShadow = true) {
+  if (!ctx || !path) return null;
+  const cache = ctx._textures ||= new Map();
+  const hit = cache.get(path);
+  if (hit) {
+    hit.castsShadow ||= castsShadow;
+    return hit.tex;
+  }
+  const entry = { tex: null, castsShadow };
+  cache.set(path, entry);
+  const url = '/asset/raw/' + path.split(/[\\/]/).map(encodeURIComponent).join('/');
+  const upload = image => {
+    let tex;
+    const gl = ctx.gl;
+    try {
+      if (ctx.lost || gl.isContextLost()) return;
+      const maxSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+      const fit = size => {
+        const limited = Math.min(maxSize, size);
+        return ctx.isGL2 ? limited : 2 ** Math.floor(Math.log2(limited));
+      };
+      const w = fit(image.width), h = fit(image.height);
+      let source = image;
+      if (w !== image.width || h !== image.height) {
+        source = document.createElement('canvas');
+        source.width = w;
+        source.height = h;
+        source.getContext('2d').drawImage(image, 0, 0, w, h);
+      }
+      tex = gl.createTexture();
+      if (!tex) return;
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+      const aniso = gl.getExtension('EXT_texture_filter_anisotropic');
+      if (aniso) gl.texParameterf(gl.TEXTURE_2D, aniso.TEXTURE_MAX_ANISOTROPY_EXT,
+        Math.min(8, gl.getParameter(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
+      gl.generateMipmap(gl.TEXTURE_2D);
+      entry.tex = tex;
+      if (entry.castsShadow) ctx._albedoGen = (ctx._albedoGen || 0) + 1;
+      mapKick();
+    } catch (e) {
+      if (tex) gl.deleteTexture(tex);
+    } finally {
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.BROWSER_DEFAULT_WEBGL);
+      if (image.close) image.close();
+    }
+  };
+  if (typeof createImageBitmap === 'function') {
+    fetch(url).then(response => {
+      if (!response.ok) return null;
+      return response.blob();
+    }).then(blob => blob && createImageBitmap(blob, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' }))
+      .then(image => { if (image) upload(image); }).catch(() => {});
+  } else {
+    const image = new Image();
+    image.onload = () => upload(image);
+    image.src = url;
+  }
+  return null;
+}
+
+function mapTexBuilder(buckets, path, normalPath) {
+  const key = path + '|' + (normalPath || '');
+  let b = buckets.get(key);
+  if (!b) {
+    b = { path, normalPath, mesh: mapGLMeshBuilder() };
+    buckets.set(key, b);
+  }
+  return b.mesh;
+}
+
+function mapNormalPath(path) {
+  return path.replace(/(\.[a-z0-9]+)$/i, '_n$1');
+}
+
+function mapNormalTex(ctx, path, normalPath) {
+  return mapAlbedoTex(ctx, normalPath || mapNormalPath(path), false);
+}
+
+function mapDrawAlbedo(ctx, gpu, cam, opts) {
+  if (!gpu?.tex) return;
+  for (const d of gpu.tex) {
+    const billboard = mapIsTreeBillboard(d.path), albedo = mapAlbedoTex(ctx, d.path);
+    if (billboard && !albedo) continue;
+    mapGLBindMesh(ctx, d, cam, Object.assign({}, opts, {
+      albedo, normal: billboard ? null : mapNormalTex(ctx, d.path, d.normalPath), groundDetail: null,
+    }));
+  }
 }
 
 function mapCompass(g, W, dpr, north = Math.atan2(Math.sin(MAPV.azimuth), Math.cos(MAPV.azimuth) * Math.sin(MAPV.tilt))) {
@@ -3763,7 +4109,7 @@ function mapWire() {
     cv.setPointerCapture(ev.pointerId);
   });
   cv.addEventListener('pointermove', ev => {
-    const dpr = Math.min(2, window.devicePixelRatio || 1), dr = MAPV.drag;
+    const dpr = Math.min(3, window.devicePixelRatio || 1), dr = MAPV.drag;
     if (dr && dr.view === MAPV.view) {
       const dx = ev.clientX - dr.x, dy = ev.clientY - dr.y;
       if (!dr.moved && Math.hypot(dx, dy) < 4) return;
@@ -4829,6 +5175,15 @@ class WebPanelServer:
                 parsed = urlsplit(self.path)
                 path = parsed.path
                 query = parse_qs(parsed.query)
+                if path.lower().startswith("/asset/raw/textures/"):
+                    asset_key = unquote(path[len("/asset/"):]).strip("/")
+                    texture = _map_service(engine)._texture_colors()
+                    png = art.png(asset_key, read_texture=texture.read if texture else None)
+                    if not png:
+                        self._send_bytes(b"", "image/png", HTTPStatus.NOT_FOUND)
+                        return
+                    self._send_bytes(png, "image/png", cache_control="public, max-age=86400")
+                    return
                 if path == "/game-art":
                     png = art.png((query.get("p") or [""])[0], GameAssets.parse_crop((query.get("crop") or [""])[0]))
                     if not png:
@@ -4851,6 +5206,19 @@ class WebPanelServer:
                     ids = [int(v) for v in (query.get("ids") or [""])[0].split(",") if v.strip().isdigit()][:2000]
                     lm = _map_service(engine)
                     self._send_json_gz(lm.shapes(ids) if lm.ready() else {"shapes": {}, "pending": len(ids)})
+                    return
+                if path == "/api/map/ground":
+                    try:
+                        gx = int((query.get("x") or [""])[0])
+                        gy = int((query.get("y") or [""])[0])
+                    except ValueError:
+                        blob = None
+                    else:
+                        blob = _map_service(engine).ground((query.get("w") or [""])[0], gx, gy)
+                    if blob is None:
+                        self._send_json({"error": "Ground tile not found"}, HTTPStatus.NOT_FOUND)
+                    else:
+                        self._send_bytes(blob, "application/octet-stream", cache_control="public, max-age=86400")
                     return
                 if path == "/api/map/terrain":
                     lm = _map_service(engine)
