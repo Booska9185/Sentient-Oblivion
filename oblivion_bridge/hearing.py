@@ -263,6 +263,7 @@ def _title_match(words: list[str], actor: Actor) -> bool:
 class Addressing:
     addressed: tuple[Hearer, ...]
     reason: str
+    exact_name: bool = False
 
     @property
     def direct(self) -> bool:
@@ -281,6 +282,10 @@ def resolve_addressees(text: str, hearers: list[Hearer], player: Player, last_sp
     if not listening:
         return None
     words = spoken_words(text)
+    # Exact full-name address has precedence over fuzzy shared surname hits.
+    exact = [h for h in listening if _phrase_score(words, h.actor.name) == 1.0]
+    if exact:
+        return Addressing(tuple(exact), "name", exact_name=True)
     named = sorted(((name_score(words, hearer.actor.name), hearer) for hearer in listening),
                    key=lambda item: (-item[0], item[1].distance))
     named = [item for item in named if item[0] >= MATCH]

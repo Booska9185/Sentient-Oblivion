@@ -16,6 +16,7 @@ Unifies all zero-token Cyrodiil situational tracking so NPCs understand:
 - Natural in-game elapsed time phrasing (``"yesterday"``, ``"3 days ago"``).
 """
 from __future__ import annotations
+import logging as _logging
 
 import html
 import json
@@ -314,7 +315,8 @@ class WorldEventsEngine:
             return
         try:
             data = tomllib.loads(self.path.read_text(encoding="utf-8-sig"))
-        except (OSError, tomllib.TOMLDecodeError):
+        except (OSError, tomllib.TOMLDecodeError) as _err:
+            _logging.getLogger("oblivion_bridge").warning("[cyrodiil_tracking.py:317] failed: data = tomllib.loads(self.path.read_text(encoding='utf-8-sig')): %r", _err)
             return
         self.spread_days = float(data.get("spread_days", SPREAD_DAYS))
         self.events = [
@@ -533,7 +535,8 @@ class MapMarkersIndex:
                             MapMarker(*m) for m in cached["markers"] if len(m) >= 6 and int(m[2]) in NAMED_MARKER_KINDS
                         ]
                         return
-                except (OSError, ValueError, TypeError, KeyError):
+                except (OSError, ValueError, TypeError, KeyError) as _err:
+                    _logging.getLogger("oblivion_bridge").warning("[cyrodiil_tracking.py:536] failed: cached = json.loads(self.cache_path.read_text(encoding='utf-8')): %r", _err)
                     pass
             if esm and esm.is_file():
                 all_markers = scan_map_markers(esm)

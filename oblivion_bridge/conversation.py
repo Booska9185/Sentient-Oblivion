@@ -19,6 +19,8 @@ class TurnSnapshot:
     weapon_out: bool = False
     in_combat: bool = False
     bounty: int = 0
+    speaker_scope: tuple[tuple[str, str], ...] = ()
+    lore_generation: int | None = None
 
 
 @dataclass
@@ -62,6 +64,15 @@ class ConversationSessions:
 
         deltas: list[str] = []
         prev = session.last_snapshot
+        # Awareness downgrade or cast change invalidates retained evidence,
+        # not just the latest turn. Do not send the earlier visible identity
+        # or a departed participant's private memory in cached history.
+        if prev is not None and (
+                (prev.awareness and snapshot.awareness and prev.awareness != snapshot.awareness)
+                or prev.speaker_scope != snapshot.speaker_scope or prev.lore_generation != snapshot.lore_generation):
+            session = SessionState(session_key=session_key, system_prompt=system_prompt, last_snapshot=snapshot)
+            self._sessions[session_key] = session
+            return session, True, ""
         if prev is not None:
             if snapshot.cell_name and snapshot.cell_name != prev.cell_name:
                 deltas.append(f"Location changed to {snapshot.cell_name}.")

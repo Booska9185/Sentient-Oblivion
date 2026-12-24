@@ -1,9 +1,15 @@
-Sentient Cyrodiil 2.2
+Sentient Cyrodiil 2.3 (Sentient Oblivion) — Grounded Dialogue & Save Memory Reliability
 
-Live 3D Map
-- Uses the game's fine land height samples and unblurred terrain color detail.
-- Restores placed Oblivion trees with original alpha-cutout billboard textures, position, rotation, and scale.
-- Keeps diffuse textures and UVs on real building and object meshes.
-- Loads texture files from the player's active game data and archives; no Bethesda assets are bundled.
+- Direct, Auto Talk, Listen and NPC/creature Bark use actual nearby actor identity, roles, eligibility and dialogue context. Hands-free group roleplay does not require microphone input.
+- Improved cloud six-turn batches, speaker/recipient validation, repetition rejection, game-record grounding, and action validation. Native room line-of-sight continues to prevent conversations across walls and locked doors.
+- Save-linked memory uses the native session and checkpoint identity to preserve earlier conversations and exclude the abandoned future after loading an older save.
+- More robust local game data indexing and controlled NPC knowledge; the live map, optional voices, microphone, and existing supported gameplay features are retained.
+- Supports classic Oblivion 1.2.0416 with OBSE/xOBSE. The base game is sufficient; installed DLCs and mods may be discovered from game data. Specific mod combinations and local model quality vary.
 
-The release retains the existing OBSE/xOBSE bridge, living NPC conversations, voice features, and save-linked memory system.
+Validation: actual native Direct, Auto, Listen (six lines) and Bark playback, genuine save/reload memory isolation, clean package installation, and focused regressions passed. Dialogue tests used a cloud model with voices disabled. No debug renderer, diagnostic launcher, private settings, credentials, game saves, Bethesda game assets, or personal memory databases are included. A graphics compatibility layer was used only in the isolated hidden Listen test; it is not required or bundled for players.
+
+Provider and privacy: configure local LM Studio or your selected supported cloud provider. Cloud dialogue and relevant gameplay context go to that provider; availability, costs and response time vary. Optional voice services and microphone setup are separately documented.
+
+Install: requires classic Oblivion 1.2.0416, xOBSE and Python 3.11/3.12. Enable OblivionAIChat.esp. Keep existing personal INI settings and saves. See the included README for the edition-specific installation procedure.
+
+Community & Support Discord: https://discord.gg/ahYdDkcdZ5

@@ -19,6 +19,7 @@ Standard library only. Nothing here blocks a reply: the library builds in the ba
 sheets are made when no conversation is running, and every lookup falls back to nothing.
 """
 from __future__ import annotations
+import logging as _logging
 
 import hashlib
 import importlib
@@ -76,6 +77,16 @@ STANDARD = (
     "- Thick skin: orders, blunt words, rough jokes, haggling and requests are normal and never offend you. You may refuse or "
     "grumble in character, but you don't take offence. Only a real insult, a threat or harm to you or yours sours your mood, "
     "and even then you answer in proportion, like an adult: no wounded speeches, no lectures about tone or manners.",
+    "- Rated-M adult world & romance: swear in your own voice. Use fuck, shit, damn, bloody hell and bastard "
+    "without censoring them. Rough characters can curse casually among friends. Mix in local Tamrielic "
+    "profanity when angry, stressed, drinking, fighting or passionate, dark humor, and raw adult attraction without PG-13 "
+    "sanitization or priggishness. Unmarried adults are genuinely romanceable and receptive to charm, bold flirting, sensual "
+    "tension and explicit intimacy. Interested adults may make the first move. When desire is mutual and both "
+    "are clearly consenting adults, speak boldly and explicitly in the character's own voice. Respect a refusal "
+    "immediately. Never mix sex with violence or coercion. Keep graphic violence and Daedric horror nonsexual. "
+    "Let personal history shape whether someone responds with rage, eerie calm or a wicked joke. "
+    "Married adults stay loyal unless disposition is very high, 75+, or an affair fits their lore. Children are "
+    "strictly non-romantic at all times.",
     "- Spoken words only: no actions in asterisks or brackets, no lists, no narration, no talk of games, AI, prompts or rules.",
 )
 CREATURE_STANDARD = (
@@ -138,7 +149,7 @@ like say said see well right good much many really still also maybe need could s
 happening happened lately recently recent news rumor rumors rumour rumours heard hear going been today these days
 lately anything everything nothing place town city area things worth tell more else work around here""".split())
 NEWS_Q = re.compile(r"\b(happening|happened|news|rumou?rs?|lately|going on|new around|heard anything|gossip)\b", re.I)
-WORD = re.compile(r"[A-Za-z][A-Za-z'\-]+")
+WORD = re.compile(r"[^\W\d_][^\W\d_]*(?:['\-][^\W\d_]+)*")
 
 
 def _h(*parts: Any) -> int:
@@ -299,7 +310,8 @@ class Mind:
         self.package = package
         self.data = Path(data_dir or (self.backend_root / "npc_mind_data"))
         self.data.mkdir(parents=True, exist_ok=True)
-        self.lore_path = self.data / f"lore_{game}.sqlite"
+        self.lore_path = (self.data / f"lore_{game}.sqlite" if data_dir else
+                          lore_index.authoritative_path(self.game_root, game))
         # Test suites set SENTIENT_NPC_MIND_STATE_DIR to a temp folder (inherited by their subprocesses) so a test
         # never writes the game's real NPC memory; unset, the state lives next to the lore library as always.
         state_dir = os.environ.get("SENTIENT_NPC_MIND_STATE_DIR", "").strip()
@@ -308,6 +320,7 @@ class Mind:
         self.state_path = (Path(state_dir) if state_dir else self.data) / f"state_{game}.sqlite"
         self.log = log
         self._local = threading.local()
+        self._shared_lore_stamp = None
         self._lock = threading.RLock()
         self._llm: Optional[Callable[[str, list, int], str]] = None
         self._jobs: "queue.Queue[tuple]" = queue.Queue()
@@ -384,16 +397,19 @@ class Mind:
         if not save or save.lower() == "default" or (save == self.save_id and not loaded):
             return
         con = self._state()
-        with self._lock, con:
-            if self.save_id and self.save_id != save:
-                self._keep_snapshot(con, self.save_id, self._snapshot(con))
-            get = lambda s: (con.execute("SELECT data FROM save_states WHERE save=?", (s,)).fetchone() or [None])[0] if s else None
-            blob = (get(parent) or get(save)) if loaded else (get(save) or get(parent))
-            if blob is not None or self.save_id or con.execute("SELECT 1 FROM save_states LIMIT 1").fetchone():
-                if blob is not None or save != self.save_id:
-                    self._restore(con, blob)
-            con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('save', ?)", (save,))
-        self._switched(save)
+        with self._lock:
+            with con:
+                if self.save_id == save and not loaded:
+                    return
+                if self.save_id and self.save_id != save:
+                    self._keep_snapshot(con, self.save_id, self._snapshot(con))
+                get = lambda s: (con.execute("SELECT data FROM save_states WHERE save=?", (s,)).fetchone() or [None])[0] if s else None
+                blob = (get(parent) or get(save)) if loaded else (get(save) or get(parent))
+                if blob is not None or self.save_id or con.execute("SELECT 1 FROM save_states LIMIT 1").fetchone():
+                    if blob is not None or save != self.save_id:
+                        self._restore(con, blob)
+                con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('save', ?)", (save,))
+            self._switched(save)
         self.log(f"[NPC ENGINE] playing save '{save}'" + (f" (from '{parent}')" if parent else ""))
 
     def save_game(self, save: str, continue_as: str = "") -> None:
@@ -426,23 +442,40 @@ class Mind:
 
     # -- storage
     def _lore(self) -> Optional[sqlite3.Connection]:
-        if not self.lore_path.is_file():
-            return None
+        stamp = lore_index.attestation_token(self.lore_path)
         con = getattr(self._local, "lore", None)
-        stamp = self.lore_path.stat().st_mtime
+        if stamp is None:
+            if con is not None:
+                con.close()
+            self._local.lore, self._local.lore_stamp = None, None
+            with self._lock:
+                self._shared_lore_stamp = None
+                self._names, self._runtime = None, None
+                self._resolved.clear()
+                self._vocab_cache.clear()
+                self._phrase_cache.clear()
+                self._conv.clear()
+                self.__dict__.pop("_handed", None)
+            return None
         if con is None or getattr(self._local, "lore_stamp", None) != stamp:
             try:
                 if con is not None:
                     con.close()
-            except Exception:
+            except Exception as _err:
+                _logging.getLogger("oblivion_bridge").warning("[npc_mind.py:449] failed: if con is not None: con.close(): %r", _err)
                 pass
             con = sqlite3.connect(f"file:{self.lore_path}?mode=ro", uri=True, check_same_thread=False)
             self._local.lore, self._local.lore_stamp = con, stamp
             with self._lock:
-                self._names, self._runtime = None, None
-                self._vocab_cache.clear()
-                self._phrase_cache.clear()
-                self._resolved.clear()
+                # A new IPC thread needs its own connection, not a cold shared index.
+                if stamp != self._shared_lore_stamp:
+                    self._shared_lore_stamp = stamp
+                    self._names, self._runtime = None, None
+                    self._vocab_cache.clear()
+                    self._phrase_cache.clear()
+                    self._resolved.clear()
+                    self._conv.clear()
+                    self.__dict__.pop("_handed", None)
         return con
 
     def _state(self) -> sqlite3.Connection:
@@ -470,6 +503,12 @@ class Mind:
                 self._ready = ok
                 if ok:
                     self.revalidate_canon()
+                # The existing one-time startup ensure above may build; every
+                # subsequent freshness check is strictly read-only. A changed
+                # manifest disables static evidence instead of guessing.
+                while True:
+                    time.sleep(1.0)
+                    self._ready = lore_index.refresh_attestation(self.game, self.game_root, self.lore_path, lm.resolve_load_order)
             except Exception as e:
                 self.log(f"[NPC ENGINE] lore library unavailable: {e}")
         threading.Thread(target=run, name="npc-mind-lore", daemon=True).start()
@@ -482,9 +521,11 @@ class Mind:
 
     # -- resolving the runtime NPC to its records
     def _runtime_order(self) -> tuple[list[str], list[str]]:
+        con = self._lore()
+        if con is None:
+            return [], []
         if self._runtime is None:
             full, light = [], []
-            con = self._lore()
             if con is not None:
                 row = con.execute("SELECT v FROM meta WHERE k='runtime_order'").fetchone()
                 for name, is_light in json.loads(row[0]) if row else []:
@@ -521,8 +562,9 @@ class Mind:
         npc_id = str(npc_id or "").strip()
         name = str(name or target.get("name") or "").strip()
         cache_key = (npc_id, name)
+        con = self._lore()  # validate even a resolved-NPC cache hit
         with self._lock:
-            base = self._resolved.get(cache_key)
+            base = self._resolved.get(cache_key) if con is not None else None
         if base is None:
             base = Npc(id=npc_id, key="", name=name, creature=creature)
             con = self._lore()
@@ -552,8 +594,9 @@ class Mind:
                 base.modded = bool(base.plugin) and not lore_index.is_base_plugin(self.game, base.plugin)
                 base.packages = json.loads(r["packages"] or "[]")
                 base.creature = base.creature or bool(r["creature"])
-            with self._lock:
-                self._resolved[cache_key] = base
+            if con is not None:
+                with self._lock:
+                    self._resolved[cache_key] = base
         npc = Npc(**{**base.__dict__})
         # what the game says now beats the records
         npc.race = str(target.get("race") or npc.race or "").strip()
@@ -585,7 +628,7 @@ class Mind:
         phrases = []
         for t in terms:
             t = re.sub(r"[^\w\s']", " ", str(t or "")).strip()
-            if len(t) >= 3 and t.lower() not in STOP:
+            if len(t) >= 2 and t.casefold() not in STOP:
                 phrases.append('"' + t.replace('"', "") + '"')
         if not phrases:
             return []
@@ -595,7 +638,8 @@ class Mind:
                 "SELECT d.id, d.kind, d.title, d.body, d.plugin, d.place, bm25(docs_fts), d.topic FROM docs_fts "
                 "JOIN docs d ON d.id = docs_fts.rowid WHERE docs_fts MATCH ? ORDER BY bm25(docs_fts) LIMIT ?",
                 (q, limit)).fetchall()
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            _logging.getLogger(__name__).warning("SENTIENT_RETRIEVAL_ERROR: lore FTS query failed: %s", exc)
             return []
 
     def _place_terms(self, cell: str) -> list[str]:
@@ -701,7 +745,7 @@ class Mind:
             kinds[kind] = kinds.get(kind, 0) + 1
             text = _clip(body, 230)
             if kind == "line":
-                line = (f"- {speaker} has been heard saying: \"{text}\"" if speaker else f"- People around here say: \"{text}\"")
+                line = (f'- Indexed dialogue ({plugin}; {speaker}, not a witnessed event): "{text}"' if speaker else f'- Indexed dialogue ({plugin}; speaker unverified): "{text}"')
             elif kind == "terminal":
                 line = f"- From a terminal entry ({_clip(title, 60)}): {text}"
             else:
@@ -714,7 +758,8 @@ class Mind:
 
     def turn_knowledge(self, npc: Npc, player_text: str) -> list[str]:
         """Facts that bear on what the player just asked, once per conversation each."""
-        words = [w for w in WORD.findall(player_text or "") if len(w) >= 4 and w.lower() not in STOP]
+        words = [w for w in WORD.findall(player_text or "") if len(w) >= 2 and w.casefold() not in STOP
+                 and (len(w) >= 4 or w[0].isupper() or not w.isascii())]
         caps = [c.strip() for c in re.findall(r"(?:[A-Z][a-z'\-]+(?:\s+(?:of|the)\s+|\s+)?){1,3}", player_text or "")]
         caps = [c for c in caps if len(c) > 3 and re.sub(r"'s$", "", c.split()[0].lower()) not in STOP | self.ALLOWED_CAPS]
         terms = caps + words
@@ -826,7 +871,8 @@ class Mind:
                 row = con.execute("SELECT kind FROM homes WHERE lname=?", (low,)).fetchone()
                 if row:
                     return row[0]
-            except sqlite3.Error:
+            except sqlite3.Error as _err:
+                _logging.getLogger("oblivion_bridge").warning("[npc_mind.py:844] failed: row = con.execute('SELECT kind FROM homes WHERE lname=?', (low,)).fetc: %r", _err)
                 pass
         for name, kind in self.KNOWN_HOMES.get(self.game, {}).items():
             if low == name or low.startswith(name + " ") or low.startswith(name + ","):
@@ -836,7 +882,8 @@ class Mind:
     def _override(self, sid: str) -> Optional[tuple[str, str]]:
         try:
             row = self._state().execute("SELECT household, home FROM overrides WHERE npc=?", (sid,)).fetchone()
-        except sqlite3.Error:
+        except sqlite3.Error as _err:
+            _logging.getLogger("oblivion_bridge").warning("[npc_mind.py:854] failed: row = self._state().execute('SELECT household, home FROM overrides WHE: %r", _err)
             return None
         return (row[0] or "", row[1] or "") if row else None
 
@@ -889,7 +936,7 @@ class Mind:
                 rows = [r for r in rows if _shown(r[0]) and not self.GENERIC_NAME.search(r[0]) and r[0] != npc.name]
                 rows.sort(key=lambda r: _h(npc.sid, r[0]))
                 if rows:
-                    out.append("- People you know around here: " + "; ".join(
+                    out.append("- Recorded residents nearby; not all are personal acquaintances: " + "; ".join(
                         f"{n} ({c.lower()})" if c and _shown(c) else n for n, c in rows[:6]) + ".")
                 places = [r[0] for r in con.execute("SELECT DISTINCT name FROM places WHERE town=? COLLATE NOCASE LIMIT 60",
                                                     (npc.town,))]
@@ -932,89 +979,51 @@ class Mind:
         return int(row[0]) if row else 0
 
     def seed_sheet(self, npc: Npc) -> dict[str, Any]:
-        s = npc.sid
-        role = npc.role
-        who = " ".join(x for x in (npc.race, npc.cls) if x) or ("creature" if npc.creature else "local")
-        place = self._place_terms(npc.cell)[0] if npc.cell else self.world
-        background = f"A {who} who lives and works around {place}."
-        if npc.modded:
-            background += " Not one of the faces everyone already knows here; new enough to still be finding their place."
-        return {
-            "background": background,
-            "temperament": _pick(self.TEMPERAMENTS, s, "t"),
-            "speech": _pick(self.SPEECH, s, "s"),
-            "wants": _pick(self.WANTS.get(role, self.WANTS["common"]), s, "w"),
-            "fears": _pick(self.FEARS, s, "f"),
-            "secret": _pick(self.SECRETS, s, "x"),
-            "opinions": [], "people": [], "about_player": "",
-        }
+        """No seeded secrets, history, personality, or completed activities."""
+        bits=[f"Race: {npc.race}" if npc.race else "",f"Class/occupation: {npc.cls}" if npc.cls else "",
+              "Factions: "+", ".join(npc.factions) if npc.factions else "",
+              "Recorded home/reference location: "+npc.home if npc.key and npc.home else ""]
+        return {"background": "; ".join(x for x in bits if x), "temperament": "", "speech": "", "wants": "", "fears": "",
+                "secret": "", "opinions": [], "people": [], "about_player": "", "_user_fields": {}}
 
     def sheet(self, npc: Npc) -> dict[str, Any]:
-        row = self._state().execute("SELECT data, source FROM sheets WHERE npc=?", (npc.sid,)).fetchone()
+        data=self.seed_sheet(npc)
+        con=self._state()
+        row=con.execute("SELECT data, source FROM sheets WHERE npc=?", (npc.sid,)).fetchone()
         if row:
+            # Old model/seed/DM rows are not factual. Only individually provenance-tagged
+            # explicit user edits from the current DM request flow may be presented separately.
             try:
-                data = json.loads(row[0])
-                if isinstance(data, dict):
-                    return data
-            except ValueError:
-                pass
-        data = self.seed_sheet(npc)
-        with self._state() as con:
-            con.execute("INSERT OR IGNORE INTO sheets(npc, data, source, updated) VALUES (?,?,?,?)",
-                        (npc.sid, json.dumps(data), "seed", time.time()))
-        if not npc.creature:
-            self._queue("write", npc)
+                stored=json.loads(row[0])
+                if row[1]=="dm" and isinstance(stored,dict) and isinstance(stored.get("_user_fields"),dict):
+                    data["_user_fields"]=stored["_user_fields"]
+            except (ValueError,TypeError): pass
+        else:
+            with con:
+                con.execute("INSERT OR IGNORE INTO sheets(npc,data,source,updated) VALUES (?,?,?,?)",
+                            (npc.sid,json.dumps(data),"game-record",time.time()))
         return data
 
     def sheet_lines(self, npc: Npc) -> list[str]:
-        d = self.sheet(npc)
-        lines = ["## Your character sheet (who you are underneath; let it show, never recite it)"]
-        if d.get("background"):
-            lines.append(f"- Background: {_clip(d['background'], 320)}")
-        tm = "; ".join(x for x in (d.get("temperament"), f"you talk in {d['speech']}" if d.get("speech") else "") if x)
-        if tm:
-            lines.append(f"- Temperament: {tm}.")
-        wf = "; ".join(x for x in (f"you want {d['wants']}" if d.get("wants") else "", f"you fear {d['fears']}" if d.get("fears") else "") if x)
-        if wf:
-            lines.append(f"- {wf[0].upper() + wf[1:]}.")
-        if d.get("secret") and not npc.creature:
-            lines.append(f"- A secret (hint at it only with someone you trust): you {d['secret']}." if not str(d["secret"]).lower().startswith("you ")
-                         else f"- A secret (hint at it only with someone you trust): {d['secret']}.")
-        ops = [str(o) for o in d.get("opinions") or [] if str(o).strip()][:3]
-        if ops:
-            lines.append("- Opinions: " + "; ".join(_clip(o, 120) for o in ops) + ".")
-        ppl = [str(p) for p in d.get("people") or [] if str(p).strip()][:3]
-        if ppl:
-            lines.append("- People in your life: " + "; ".join(_clip(p, 100) for p in ppl) + ".")
-        if d.get("about_player"):
-            lines.append(f"- What you make of the player so far: {_clip(d['about_player'], 200)}")
-        home = self.home_lines(npc)
-        if home:
-            lines += home
-        elif npc.home and npc.home.lower() not in (npc.cell or "").lower():
-            lines.append(f"- Where you are usually found: {npc.home}.")
-        hw = self.HOMEWORLD.get(self.game)
-        if hw and npc.plugin.lower() in hw[0]:
-            lines.append(f"- Home: you live in {hw[1]}, not in {hw[2]}; talk about your own place and people.")
+        d=self.sheet(npc)
+        lines=["## Grounded profile (actual game identity; do not recite as metadata)"]
+        if d.get("background"): lines.append("- "+_clip(d["background"],420))
+        user=d.get("_user_fields") or {}
+        if user:
+            lines.append("## Explicit user-authored roleplay direction for this NPC, not game-record facts")
+            for field,value in user.items():
+                lines.append(f"- {field}: {_clip(str(value),240)}")
         return lines
 
     def note_talk(self, npc: Npc, memory_summary: str = "") -> None:
-        """A new conversation started: count it, and grow the sheet every few talks."""
-        con = self._state()
-        self.sheet(npc)
+        """Keep conversation counts; never promote generated profiles into facts."""
+        con=self._state();self.sheet(npc)
         with con:
-            con.execute("UPDATE sheets SET talks = talks + 1 WHERE npc=?", (npc.sid,))
-        row = con.execute("SELECT talks, grown_at, source FROM sheets WHERE npc=?", (npc.sid,)).fetchone()
-        if row and memory_summary and row[0] - row[1] >= 4 and not npc.creature:
-            self._queue("grow", npc, memory_summary)
+            con.execute("UPDATE sheets SET talks=talks+1 WHERE npc=?", (npc.sid,))
 
     def _queue(self, kind: str, npc: Npc, payload: str = "") -> None:
-        k = f"{kind}:{payload if kind == 'dm' else npc.sid}"
-        with self._lock:
-            if k in self._queued:
-                return
-            self._queued.add(k)
-        self._jobs.put((kind, npc, payload))
+        """No automatic model bio or world-canon jobs; explicit DM requests remain separate."""
+        return
 
     def _worker(self) -> None:
         while True:
@@ -1045,7 +1054,8 @@ class Mind:
         blob = re.sub(r",(\s*[}\]])", r"\1", m.group(0))
         try:
             data = json.loads(blob)
-        except ValueError:
+        except ValueError as _err:
+            _logging.getLogger("oblivion_bridge").warning("[npc_mind.py:1063] failed: data = json.loads(blob): %r", _err)
             return None
         return data if isinstance(data, dict) else None
 
@@ -1067,47 +1077,12 @@ class Mind:
         return "\n".join(facts)
 
     def _write_sheet(self, npc: Npc) -> None:
-        system = (f"You write character sheets for people in {self.title}, set in {self.world}. Use the facts given and "
-                  "plausible everyday detail that fits the setting. Never invent famous events, named places or named "
-                  "people that are not in the facts. Reply with one JSON object and nothing else.")
-        user = (self._facts_block(npc) + "\n\nWrite this person's sheet as JSON with these keys: "
-                '"background" (two sentences: where they come from and how they ended up here), '
-                '"temperament" (a short phrase), "speech" (how they talk, a short phrase), "wants" (a short phrase), '
-                '"fears" (a short phrase), "secret" (a short phrase, something they keep to themselves), '
-                '"opinions" (list of two short opinions about things or groups named in the facts), '
-                '"people" (list of up to two people from the facts and what they are to this person; empty if none).')
-        data = self._ask_json(system, user)
-        if not data or not data.get("background"):
-            return
-        base = self.sheet(npc)
-        for k in ("background", "temperament", "speech", "wants", "fears", "secret"):
-            if isinstance(data.get(k), str) and data[k].strip():
-                base[k] = _clip(data[k].strip(), 360)
-        for k in ("opinions", "people"):
-            if isinstance(data.get(k), list):
-                base[k] = [_clip(str(x), 140) for x in data[k] if str(x).strip()][:3]
-        with self._state() as con:
-            con.execute("UPDATE sheets SET data=?, source='model', updated=? WHERE npc=?", (json.dumps(base), time.time(), npc.sid))
-        self.log(f"[NPC ENGINE] character sheet written for {npc.name}")
+        """Deprecated model biography route, intentionally inactive."""
+        return
 
     def _grow_sheet(self, npc: Npc, memory_summary: str) -> None:
-        base = self.sheet(npc)
-        system = (f"You keep a character sheet for a person in {self.title} up to date. Change only what recent events "
-                  "justify; keep everything else. Reply with one JSON object and nothing else.")
-        user = ("Current sheet:\n" + json.dumps(base, ensure_ascii=False) + "\n\nWhat they remember of the player:\n"
-                + _clip(memory_summary, 1400) + '\n\nReturn the sheet as JSON with the same keys, plus "about_player" '
-                "(one sentence: what this person now thinks of the player and why).")
-        data = self._ask_json(system, user)
-        if not data:
-            return
-        for k in ("wants", "fears", "temperament", "about_player"):
-            if isinstance(data.get(k), str) and data[k].strip():
-                base[k] = _clip(data[k].strip(), 300)
-        if isinstance(data.get("opinions"), list):
-            base["opinions"] = [_clip(str(x), 140) for x in data["opinions"] if str(x).strip()][:3]
-        with self._state() as con:
-            con.execute("UPDATE sheets SET data=?, updated=?, grown_at=talks WHERE npc=?", (json.dumps(base), time.time(), npc.sid))
-        self.log(f"[NPC ENGINE] character sheet grown for {npc.name}")
+        """Deprecated model biography route, intentionally inactive."""
+        return
 
     # ------------------------------------------------------------------------------------------- 5. their day
     ACTIVITY = (
@@ -1155,42 +1130,15 @@ class Mind:
         return "late in the evening"
 
     def day_lines(self, npc: Npc) -> list[str]:
-        if npc.creature:
-            return []
-        h = npc.hour
-        acts: list[tuple[float, str, str]] = []
-        for pk in npc.packages or []:
-            edid = str(pk.get("edid") or "")
-            words = lore_index.split_words(edid)
-            act = ""
-            for keys, phrase in self.ACTIVITY:
-                if any(w in keys or any(w.startswith(k) for k in keys) for w in words):
-                    act = phrase
-                    break
-            if not act:
-                continue
-            start = pk.get("hour", -1)
-            place = pk.get("place") or ""
-            acts.append((float(start) if isinstance(start, (int, float)) and start >= 0 else -1.0, act, place))
-        lines: list[str] = []
-        if acts and h is not None:
-            timed = sorted([a for a in acts if 0 <= a[0] <= h], key=lambda a: a[0])
-            if timed:
-                bits = []
-                for start, act, place in timed[-3:]:
-                    when = self._when(int(start))
-                    bits.append(f"{when} you {act}" + (f" at {place}" if place and _shown(place) else ""))
-                lines.append("- Earlier today: " + "; ".join(bits) + ".")
-        if not lines:
-            day = int((npc.hour or 0) // 24)
-            phrase = _pick(self.ROLE_DAY.get(npc.role, self.ROLE_DAY["common"]), npc.sid, "day", day, _part_of_day(h))
-            usual = next((a[1] for a in acts if a[0] < 0), "")
-            lines.append(f"- Today so far you {phrase}" + (f", and you {usual}" if usual and usual not in phrase else "") + ".")
-        when = _part_of_day(h)
-        if when:
-            lines.append(f"- It is {when} now" + (f", {npc.weather.lower()}" if npc.weather and npc.weather.lower() != "unknown" else "")
-                         + "; you feel it (tired, hungry, restless or content, as fits).")
-        return ["## Your day so far"] + lines
+        """Packages are schedules, not evidence that an action happened."""
+        if npc.creature:return []
+        lines=[]
+        if npc.hour is not None:lines.append(f"- Current observed local hour: {npc.hour:.0f}:00.")
+        for pk in (npc.packages or [])[:5]:
+            place=pk.get("place");hour=pk.get("hour",-1)
+            if place and isinstance(hour,(int,float)) and hour>=0:
+                lines.append(f"- Recorded schedule suggests {place} around {hour:.0f}:00; not proof you went there today.")
+        return ["## Observed time and record-based schedule (not a history)"]+lines if lines else []
 
     # ------------------------------------------------------------------------------------------- 6. gossip
     def observe_social(self, npc, name, place, memory=(), evidence=(), day=None):
@@ -1303,14 +1251,21 @@ class Mind:
     def canon_lines(self, npc: Npc) -> list[str]:
         town = self._town_key(npc).lower()
         con = self._state()
-        facts = [r[0] for r in con.execute("SELECT fact FROM canon WHERE town=? AND active=1 ORDER BY id DESC LIMIT ?",
-                                           (town, self.CANON_SHOWN))] if town else []
+        local_story = con.execute(
+            "SELECT fact, source FROM canon WHERE town=? AND active=1 ORDER BY id DESC LIMIT ?",
+            (town, self.CANON_SHOWN),
+        ).fetchall() if town else []
+        facts = [fact for fact, source in local_story if source == "player"]
+        rumors = [fact for fact, source in local_story if source != "player"]
         fixes = con.execute("SELECT id, text FROM corrections WHERE npc=? AND uses<2 ORDER BY id DESC LIMIT 2",
                             (npc.sid,)).fetchall()
         out: list[str] = []
         if facts:
-            out += ["## What people here hold true (the town's shared story; build on it, never contradict it)"]
+            out += ["## Town facts established by the player"]
             out += [f"- {_clip(f, 220)}" for f in facts]
+        if rumors:
+            out += ["## Unverified local talk (optional background; mention as hearsay)"]
+            out += [f"- {_clip(rumor, 220)}" for rumor in rumors]
         if fixes:
             out += ["## Something you got wrong before (set it straight naturally if it comes up)"]
             out += [f"- {_clip(t, 220)}" for _i, t in fixes]
@@ -1338,7 +1293,7 @@ class Mind:
         last = (con.execute("SELECT last_said FROM dm_state WHERE town=?", (town_l,)).fetchone() or (0,))[0]
         lines = con.execute("SELECT s.id, n.name, s.npc, s.text FROM said s JOIN npc_town n ON n.npc=s.npc "
                             "WHERE n.town=? AND s.id>? ORDER BY s.id LIMIT 40", (town_l, last)).fetchall()
-        canon = con.execute("SELECT id, fact FROM canon WHERE town=? AND active=1 ORDER BY id DESC LIMIT 12", (town_l,)).fetchall()
+        canon = con.execute("SELECT id, fact, source FROM canon WHERE town=? AND active=1 ORDER BY id DESC LIMIT 12", (town_l,)).fetchall()
         people, places = self._town_data(town)
         names_said = " ".join(t for _i, _n, _s, t in lines)
         caps = list(dict.fromkeys(re.findall(r"(?<![\w'])[A-Z][\w'\-]+(?:\s+(?:of|the)?\s*[A-Z][\w'\-]+)*", names_said)))[:10]
@@ -1349,23 +1304,28 @@ class Mind:
                 facts.append(f"[{kind}] {_clip(body, 200)}")
         world = f"{town} in {self.title}"
         system = (f"You are the keeper of the world for {world}. You keep the townsfolk's shared story consistent with the "
-                  "game's real data. The data always wins; shared canon beats one person's word. Never invent named people, "
+                  "game's real data. Game data and player-established facts are evidence. Unverified talk is hearsay, "
+                  "even when many people repeat it. Never invent named people, "
                   "places or factions that are not in the data. Reply with one JSON object and nothing else.")
         data_block = ("People who live here: " + ("; ".join(people[:30]) or "unknown") + "\n"
                       "Places here: " + (", ".join(places[:20]) or "unknown") + "\n"
                       + ("Facts from the game data:\n" + "\n".join(facts) + "\n" if facts else ""))
-        canon_block = "\n".join(f"#{i}: {f}" for i, f in canon) or "(none yet)"
+        canon_block = "\n".join(
+            f"#{i} ({'player-established' if source == 'player' else 'unverified talk'}): {fact}"
+            for i, fact, source in canon
+        ) or "(none yet)"
         if lines:
             said_block = "\n".join(f"{n}: {t}" for _i, n, _s, t in lines)
             task = ("Check what was said against the data and the canon. Return JSON with: "
-                    '"add" (list of up to 3 short new facts about this town that people said and that fit the data and canon; '
-                    'plain statements, no quotes), "retire" (list of canon numbers that the data or other canon contradicts), '
-                    '"fix" (list of {"name": who said something false, "correction": one sentence they should know now}).')
+                    '"add" (up to 3 short local rumors that fit known places and people; preserve the source and uncertainty), '
+                    '"retire" (IDs contradicted by the supplied game data), '
+                    '"fix" (list of {"name": speaker, "correction": one sentence supported by supplied game data}). '
+                    'Leave retire and fix empty when the game data does not settle a claim.')
         else:
             said_block = "(nobody has talked here yet)"
-            task = ("This town has no shared story yet. Return JSON with \"add\": 4 short facts everyone here would know, "
-                    "built only from the people and places above: who runs what, a local worry, a custom or habit, "
-                    "and a rumor about one of the real places. \"retire\" and \"fix\" as empty lists.")
+            task = ('Return JSON with "add": up to 4 brief conversation topics grounded in the known people '
+                    'and places above. Use ordinary duties or questions people might have. '
+                    'Leave "retire" and "fix" empty.')
         user = f"{data_block}\nCurrent canon:\n{canon_block}\n\nWhat people said lately:\n{said_block}\n\n{task}"
         out = self._ask_json(system, user, max_tokens=500)
         top = lines[-1][0] if lines else last
@@ -1383,16 +1343,17 @@ class Mind:
                 if self.invented_names(f, context) or self.FOREIGN.search(f):
                     result["rejected"] += 1    # the DM may not hallucinate either
                     continue
-                if any(self._sim(_tokens(f), _tokens(c)) > 0.6 for _i, c in canon):
+                if any(self._sim(_tokens(f), _tokens(c)) > 0.6 for _i, c, _source in canon):
                     continue
                 con.execute("INSERT INTO canon(town, fact, source, t) VALUES (?,?,?,?)",
                             (town_l, f, "seed" if not lines else "said", now))
                 result["added"] += 1
-            ids = {i for i, _f in canon}
+            ids = {i for i, _f, source in canon if source != "player"}
             for r in out.get("retire") or []:
                 try:
                     rid = int(str(r).lstrip("#"))
-                except ValueError:
+                except ValueError as _err:
+                    _logging.getLogger("oblivion_bridge").warning("[npc_mind.py:1422] failed: rid = int(str(r).lstrip('#')): %r", _err)
                     continue
                 if rid in ids:
                     con.execute("UPDATE canon SET active=0, note='retired by the DM' WHERE id=?", (rid,))
@@ -1606,7 +1567,8 @@ class Mind:
                 elif kind in ("forget", "hook_done", "canon_retire"):
                     try:
                         rid = int(str(op.get("id")).lstrip("#"))
-                    except (TypeError, ValueError):
+                    except (TypeError, ValueError) as _err:
+                        _logging.getLogger("oblivion_bridge").warning("[npc_mind.py:1636] failed: rid = int(str(op.get('id')).lstrip('#')): %r", _err)
                         continue
                     table, col = {"forget": ("remember", "active"), "hook_done": ("hooks", "active"),
                                   "canon_retire": ("canon", "active")}[kind]
@@ -1620,10 +1582,11 @@ class Mind:
                 elif kind in ("sheet", "person") and (kind == "person" or op.get("field") in self.SHEET_FIELDS) and len(txt) > 2:
                     sheet = self.sheet(npc)
                     field = "people" if kind == "person" else str(op.get("field"))
-                    before = sheet.get(field)
-                    sheet[field] = ([*(sheet.get("people") or []), txt][-4:] if kind == "person" else txt)
+                    explicit=sheet.setdefault("_user_fields",{})
+                    before = explicit.get(field)
+                    explicit[field] = ([*(explicit.get("people") or []), txt][-4:] if kind == "person" else txt)
                     con.execute("UPDATE sheets SET data=?, source='dm', updated=? WHERE npc=?", (json.dumps(sheet), now, npc.sid))
-                    undo.append({"table": "sheet", "npc": npc.sid, "field": field, "before": before})
+                    undo.append({"table": "sheet", "npc": npc.sid, "field": field, "before": before, "user_field": True})
                     changes.append(f"{'Person in their life' if kind == 'person' else field.replace('_', ' ').capitalize()}: {txt}")
                 elif kind == "household":
                     hk = str(op.get("kind") or "").lower()
@@ -1675,7 +1638,12 @@ class Mind:
                     r = con.execute("SELECT data FROM sheets WHERE npc=?", (u["npc"],)).fetchone()
                     if r:
                         d = json.loads(r[0] or "{}")
-                        d[u["field"]] = u.get("before")
+                        if u.get("user_field"):
+                            fields=d.setdefault("_user_fields",{})
+                            if u.get("before") is None:fields.pop(u["field"],None)
+                            else:fields[u["field"]]=u["before"]
+                        else:
+                            d[u["field"]] = u.get("before")
                         con.execute("UPDATE sheets SET data=? WHERE npc=?", (json.dumps(d), u["npc"]))
                 elif t == "overrides":
                     if u.get("before"):
@@ -1806,6 +1774,9 @@ class Mind:
         for prev in self._recent_own(sid):
             if self._sim(toks, prev.split()) >= 0.6:
                 return "it repeats something this character already said"
+        for prev in self._recent_others(sid, 12):
+            if self._sim(toks, prev.split()) >= 0.66:
+                return "another character just said nearly the same line"
         for prev in self._recent_others(sid):
             if self._sim(toks, prev.split()) >= 0.75:
                 return "another character said nearly the same line"
@@ -1850,6 +1821,23 @@ class Mind:
             return delta
         conv = self._conv.get(self._sid_for(npc_id, name), {})
         return delta if self.hostile(player_text or conv.get("player_text", "")) else 0
+
+    PROMPT_LEAK = re.compile(
+        r"(?i)(?:\bwrite (?:only|exactly) (?:line|\d+|one|two|three|four|five|six)\b|"
+        r"\beach speaker (?:picks up|answers)\b|\breply with (?:only|exactly|one)\b|"
+        r"\bin the form ['\"]?speaker name|\blines so far:|\bscene direction \(private|"
+        r"\bthis is the last line:|\bdo not force one turn per npc\b).*$",
+        re.S,
+    )
+
+    @classmethod
+    def strip_prompt_leak(cls, text: str) -> str:
+        if not text:
+            return ""
+        cleaned = cls.PROMPT_LEAK.sub("", text).strip().rstrip(",;:- ")
+        if cleaned and cleaned[-1] not in ".!?\"'":
+            cleaned += "."
+        return cleaned if len(cleaned.split()) >= 3 else ""
 
     META = re.compile(r"\b(as an ai|language model|my (prompt|instructions|programming)|role-?play|this game|npc|the player|"
                       r"game master|character sheet|system message)\b", re.I)
@@ -1961,6 +1949,7 @@ class Mind:
     def begin(self, npc: Npc, system_prompt: str) -> None:
         conv = self._conv.setdefault(npc.sid, {"given": set()})
         conv["context"] = (system_prompt or "").lower()
+        conv["system"] = system_prompt or ""
         conv["changed"] = False
         conv["first"] = True
         conv["n"] = 0
@@ -1977,6 +1966,11 @@ class Mind:
             sentence = sentence[label.end():].strip()   # "Dynari: My feet..." -> the speaker label is not speech
             if not sentence:
                 return ""
+        if self.PROMPT_LEAK.search(sentence):
+            self.log(f"[NPC ENGINE] stripped prompt leak in {name}: {sentence!r}")
+            sentence = self.strip_prompt_leak(sentence)
+            if not sentence:
+                return ""
         sentence = clean_spoken(name, sentence)
         sid = self._sid_for(npc_id, name)
         conv = self._conv.setdefault(sid, {"given": set()})
@@ -1990,14 +1984,19 @@ class Mind:
         if not probs:
             self.record(sid, sentence)
             return sentence
-        fixed = self._rewrite(name, sentence, probs, player_text)
+        soft = ("names something", "too long", "opens the same way", "keeps leaning", "keep using")
+        if all(any(k in p for k in soft) for p in probs):
+            # Style notes only: the model's own in-character line beats a rewrite written without the character.
+            self.record(sid, sentence)
+            return sentence
+        fixed = self._rewrite(name, sentence, probs, player_text, persona=conv.get("system", ""))
         conv["changed"] = True
         if fixed:
             conv["last_fix"] = fixed
         if fixed:
             hard = [p for p in self.problems(sid, fixed, context, creature) if "too long" not in p]
             if hard:   # one more try, free of the old wording: a fresh line beats a patched stock one
-                again = self._rewrite(name, fixed, hard, player_text, fresh=True)
+                again = self._rewrite(name, fixed, hard, player_text, fresh=True, persona=conv.get("system", ""))
                 if again and not [p for p in self.problems(sid, again, context, creature) if "too long" not in p]:
                     fixed, hard = again, []
                     conv["last_fix"] = again
@@ -2019,30 +2018,37 @@ class Mind:
                     return npc.sid
         return str(npc_id or name or "").strip() or "unknown"
 
-    def _rewrite(self, name: str, sentence: str, probs: list[str], player_text: str, fresh: bool = False) -> str:
+    def _rewrite(self, name: str, sentence: str, probs: list[str], player_text: str, fresh: bool = False,
+                 persona: str = "") -> str:
         if self._llm is None:
             return ""
+        # The rewrite speaks as the same character under the same rules (personality, memories, Rated M
+        # romance guidelines); without them it produced flat, characterless stock answers.
+        role = (persona.strip() + "\n\n") if persona.strip() else ""
         if fresh:
-            system = f"You write one spoken line for {name}, a character in {self.title}. Reply with only the spoken line."
-            user = (f"The player said: \"{_clip(player_text, 200)}\"\nA draft answer was: \"{sentence}\"\n"
-                    f"It failed because {'; '.join(probs)}.\nWrite a different answer in under 15 words, in plain everyday "
-                    "words, that answers the player directly. Use none of the draft's wording, no greeting formula, no "
-                    "remark on the player's looks or travels, and no names unless the player used them.")
+            system = (f"{role}You now write one spoken line for {name}, a character in {self.title}, true to everything "
+                      "above. Reply with only the spoken line.")
+            user = (f"The player said: \"{_clip(player_text, 300)}\"\nA draft answer was: \"{sentence}\"\n"
+                    f"It failed because {'; '.join(probs)}.\nWrite a different answer that responds to exactly what the "
+                    f"player said, in {name}'s own voice, mood and attitude, one or two spoken sentences. Use none of the "
+                    "draft's wording and no greeting formula.")
             try:
                 raw = self._llm(system, [{"role": "user", "text": user}], 60) or ""
-            except Exception:
+            except Exception as _err:
+                _logging.getLogger("oblivion_bridge").warning("[npc_mind.py:2096] failed: raw = self._llm(system, [{'role': 'user', 'text': user}], 60) or '': %r", _err)
                 return ""
             raw = re.sub(r"<(think|thought)>.*?</\1>", "", raw, flags=re.S | re.I).strip()
             raw = raw.splitlines()[0].strip() if raw else ""
             return re.sub(r"^[A-Z][\w' .\-]{0,40}:\s+", "", raw).strip().strip('"').strip()
-        system = (f"You fix one spoken line for {name}, a character in {self.title}. Keep the meaning and the character's "
-                  "voice. Reply with only the corrected spoken line.")
-        user = (f"The player said: \"{_clip(player_text, 200)}\"\nThe line: \"{sentence}\"\nProblems: {'; '.join(probs)}.\n"
-                "Rewrite it as one natural spoken sentence under 20 words that fixes every problem. If it named something "
+        system = (f"{role}You now fix one spoken line for {name}, a character in {self.title}, true to everything above. "
+                  "Keep the meaning, the heat and the character's voice. Reply with only the corrected spoken line.")
+        user = (f"The player said: \"{_clip(player_text, 300)}\"\nThe line: \"{sentence}\"\nProblems: {'; '.join(probs)}.\n"
+                "Rewrite it as natural speech (one or two sentences) that fixes every problem. If it named something "
                 "that doesn't exist, say it without that name. If it was a stock phrase, say it the way only this person would.")
         try:
             raw = self._llm(system, [{"role": "user", "text": user}], 70) or ""
-        except Exception:
+        except Exception as _err:
+            _logging.getLogger("oblivion_bridge").warning("[npc_mind.py:2108] failed: raw = self._llm(system, [{'role': 'user', 'text': user}], 70) or '': %r", _err)
             return ""
         raw = re.sub(r"<(think|thought)>.*?</\1>", "", raw, flags=re.S | re.I).strip()
         raw = raw.splitlines()[0].strip() if raw else ""
@@ -2069,6 +2075,12 @@ class Mind:
                 conv["changed"] = False
                 streamed = [self._DISP_DOWN.sub("", s) if not self.hostile(player_text) else s for s in streamed]
                 return (" ".join(s for s in streamed if s) + (" " + tags if tags else "")).strip()
+            if not streamed and conv.get("changed"):
+                # Every streamed sentence was dropped. Never fall back to the raw, unreviewed reply.
+                conv["changed"] = False
+                self.log(f"[NPC ENGINE] {name}: every sentence of the reply was dropped; nothing spoken "
+                         f"(raw reply was {_clip(body, 160)!r})")
+                return tags
             return reply
         sentences = [s for s in re.split(r"(?<=[.!?])\s+", body.strip()) if s.strip()]
         kept = [self.review_sentence(npc_id, name, s, player_text, creature) for s in sentences]
@@ -2096,6 +2108,8 @@ class Mind:
         self.note_talk(npc, str((memory or {}).get("long_term_summary") or ""))
         out: dict[str, list[str]] = {"standard": list(CREATURE_STANDARD if npc.creature else STANDARD)}
         out["identity"] = self.sheet_lines(npc) + self.dm_lines(npc)
+        if npc.cell and not npc.creature:
+            out["identity"].insert(1, f"- Current location & station: You are standing inside {npc.cell} right now (never speak of it as a distant town), and your actual station/role is {npc.cls or 'local resident'} (never claim guard watch, noble orders, or services outside your role).")
         if not npc.creature:
             out["identity"] += self.world_lines(npc)
             out["identity"] += self.canon_lines(npc)
@@ -2114,7 +2128,7 @@ class Mind:
                 out["knowledge"] = ["## What you know (real facts of this world; use what fits, never recite)"] + [l for _, l in facts]
             if npc.modded:
                 out.setdefault("knowledge", []).append(
-                    f"- You are not one of the faces everyone already knows; your story belongs to {npc.plugin.rsplit('.', 1)[0]}. "
+                    f"- Your authored record belongs to {npc.plugin.rsplit('.', 1)[0]}; do not infer how long you have lived here. "
                     "Talk about your own place and people.")
         out["gossip"] = self.social_news(npc.sid, npc.cell, npc.disposition)
         out["avoid"] = self.avoid_lines(npc)
@@ -2210,6 +2224,7 @@ def safe(fn: Callable, *args: Any, default: Any = None, **kwargs: Any) -> Any:
     except Exception as e:  # pragma: no cover - defensive
         try:
             (_MIND.log if _MIND else print)(f"[NPC ENGINE] {getattr(fn, '__name__', 'call')} failed: {e}")
-        except Exception:
+        except Exception as _err:
+            _logging.getLogger("oblivion_bridge").warning("[npc_mind.py:2284] failed: (_MIND.log if _MIND else print)(f'[NPC ENGINE] {getattr(fn, '__name__': %r", _err)
             pass
         return default

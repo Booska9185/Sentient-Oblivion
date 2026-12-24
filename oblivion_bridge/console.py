@@ -5,6 +5,7 @@ connection, player speech, NPC replies, actions, hotkeys, and any warnings or
 errors) while full technical logs stay in ``bridge.log``.
 """
 from __future__ import annotations
+import logging as _logging
 
 import os
 import sys
@@ -38,7 +39,8 @@ def init_windows_terminal(title: str = "Sentient Cyrodiil 2.0") -> None:
         kernel32 = ctypes.windll.kernel32
         try:
             kernel32.SetConsoleTitleW(title)
-        except Exception:
+        except Exception as _err:
+            _logging.getLogger("oblivion_bridge").warning("[console.py:41] failed: kernel32.SetConsoleTitleW(title): %r", _err)
             pass
         # Clear ENABLE_QUICK_EDIT_MODE (0x0040) and set ENABLE_EXTENDED_FLAGS (0x0080).
         h_stdin = kernel32.GetStdHandle(-10)
@@ -51,7 +53,8 @@ def init_windows_terminal(title: str = "Sentient Cyrodiil 2.0") -> None:
         out_mode = ctypes.c_ulong()
         if h_stdout and kernel32.GetConsoleMode(h_stdout, ctypes.byref(out_mode)):
             kernel32.SetConsoleMode(h_stdout, out_mode.value | 0x0004)
-    except Exception:
+    except Exception as _err:
+        _logging.getLogger("oblivion_bridge").warning("[console.py:54] failed: import ctypes: %r", _err)
         pass
 
 
@@ -72,7 +75,8 @@ def banner(title: str, subtitle: str) -> None:
             out.write(f"{STYLES['bold']}{title}{RESET}\n")
             out.write(f"{STYLES['quiet']}{subtitle}{RESET}\n\n")
             out.flush()
-        except (OSError, ValueError):
+        except (OSError, ValueError) as _err:
+            _logging.getLogger("oblivion_bridge").warning("[console.py:75] failed: out.write(f'{STYLES['bold']}{title}{RESET}/n'): %r", _err)
             pass
 
 
@@ -90,5 +94,6 @@ def feed(text: str, style: str = "info") -> None:
         try:
             out.write(f"{color}{line}{RESET}\n" if color else f"{line}\n")
             out.flush()
-        except (OSError, ValueError):
+        except (OSError, ValueError) as _err:
+            _logging.getLogger("oblivion_bridge").warning("[console.py:93] failed: out.write(f'{color}{line}{RESET}/n' if color else f'{line}/n'): %r", _err)
             pass

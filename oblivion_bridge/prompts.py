@@ -5,8 +5,10 @@ never leaks hidden player identity when awareness is ``heard-unseen`` or
 ``recently-detected``, and gates RPG action micro-tags strictly on scene state.
 """
 from __future__ import annotations
+import logging as _logging
 
 import math
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -32,6 +34,14 @@ try:
     from . import npc_mind as _npc_mind
 except Exception:  # without the engine the prompt is built exactly as before
     _npc_mind = None
+
+
+def _race_or_missing(actor) -> str:
+    """The race the game sent. A missing race is logged and left empty, never replaced with a default."""
+    race = str(getattr(actor, "race", "") or "").strip()
+    if not race:
+        print(f"[RACE MISSING] {getattr(actor, 'name', '?')}: the game sent no race; none was invented")
+    return race
 
 
 def _npc_mind_npc(actor: Actor, world: World):
@@ -66,6 +76,23 @@ def _npc_mind_system(sections: list[str], primary: Hearer, world: World, chronic
     return _npc_mind.safe(build, default=sections)
 
 
+# --- world-engine: Sentient World Engine hook (stamped by "Sentient World Engine/stamp_world.py") ---
+
+def _world_mind(primary: Hearer, world: World) -> list[str]:
+    """World Engine: what is on this NPC's mind in the living world (stamped by stamp_world.py)."""
+    from . import world_adapter as _world
+    a = primary.actor
+    if a.creature or not a.name:
+        return []
+    try:
+        lines = _world.mind_block_active({"name": a.name, "race": a.race, "gender": a.sex, "class": a.class_name,
+                                          "raw_id": a.base or a.ref})
+    except Exception as exc:
+        _world.we.log_error(f"'on your mind' for {a.name}", exc)
+        return []
+    return ["\n".join(lines)] if lines else []
+# --- end world-engine ---
+
 def _npc_mind_turn(primary: Hearer, world: World, text: str) -> list[str]:
     m, npc = _npc_mind_npc(primary.actor, world)
     if m is None:
@@ -79,13 +106,92 @@ DEFAULT_SYSTEM_PREFIX = (
     "Stay completely in character using grounded Tamrielic speech, short natural spoken sentences, "
     "and zero meta commentary. Never mention AI, prompts, models, FormIDs, game menus, files, or rules. "
     "Never use stage directions, asterisks, parentheses, or markdown. "
+    "Every line is only words the character says out loud: never describe what anyone does, how they look or sound, or "
+    "where they point, and never speak of yourself by name or as he or she (no 'Sigrid gestures at the ruins'). "
+    "Never open by repeating the player's question or words back; answer it. "
     "Never write lines spoken by the player. Prefix every spoken line with 'Name: '."
 )
 
 DIALOGUE_GROUNDING = (
     "Let each speaker's trade, loyalties, and temperament shape their words. Use observations, memories, and lore "
-    "the speaker could know. If a route, item, or quest detail is uncertain, say so in character. Treat rumor as rumor."
+    "the speaker could know. If a route, item, or quest detail is uncertain, say so in character. Treat rumor as rumor. "
+    "Swear naturally and uncensored. Use fuck, fucking, shit, damn, bastard or bloody hell alongside Tamrielic "
+    "curses like 'By Oblivion!' when they fit your voice. Speak with Tamrielic grit when angry, drinking, fighting, or "
+    "passionate, dark humor, and genuine adult chemistry without PG-13 sanitization. Unmarried adults are romanceable and "
+    "receptive to charm, bold flirting, sensual tension, and adult intimacy (flirting back warmly at disposition 40+, while "
+    "married NPCs stay loyal unless disposition is 75+ or an affair fits their lore; children are strictly non-romantic). "
+    "Adult female NPCs are sexually bold toward the player: they make the first move, flirt openly and proposition "
+    "frankly when the mood fits, and back off if the player says no. "
+    "Khajiit, Argonians, Spriggans and sapient adult humanoid Daedra (Dremora, Golden Saints, Dark Seducers, Xivilai) can "
+    "flirt and be romanced like anyone else; animals and beasts (wolves, bears, horses, rats, trolls) never take part "
+    "in sexual or romantic talk. "
+    "Sexual content is only ever between consenting adults: never rape or any sexual violence. Other violence, murder, "
+    "necromancy and Daedric horror can be graphic. Keep violence and sex separate. Never eroticize harm, fear "
+    "or coercion. In a mutually intimate adult exchange, speak explicitly when it suits the character. "
+    "Let the actual place, relationship and events shape how far the conversation goes. Current observed facts and recorded game evidence outrank generated biography or guesses. Use actual names, locations and duties when known; do not invent quest progress, relationships, destinations, secrets, or completed game actions. Unverified information is uncertainty, not fact. Every conversation should answer, ask, report, refuse or decide something meaningful; avoid filler and recycled banter."
+    " Feelings must be heard in the voice: exclamations when angry or excited, broken-off words and '...' when afraid "
+    "or grieving, a written-out laugh ('Ha! Hahaha!'), broken sobbing words for crying, 'Aaagh!' or 'Nooo!' for a scream, '!!' at the end of a yelled line; never capital-letter words."
 )
+
+_MALE_OFF = ("Male NPCs and male creatures never flirt with, hit on or proposition the player, and never answer the "
+             "player's flirting with romance; they stay friendly, rude or businesslike instead.")
+_MALE_ON = ("Adult male NPCs may also be bold toward the player: they flirt, make the first move and proposition "
+            "frankly when the mood fits, and back off if the player says no.")
+_ROMANCE_CACHE: dict = {}
+
+
+def _male_flirt_on() -> bool:
+    """[Romance] MaleNpcsFlirt in OblivionAIChat.ini (0 = off, the default). Read again whenever the file changes."""
+    from pathlib import Path as _P
+    ini = Path(os.environ["SENTIENT_GAME_ROOT"]) / "Data" / "OBSE" / "Plugins" / "OblivionAIChat.ini"
+    try:
+        stamp = ini.stat().st_mtime
+    except OSError as exc:
+        print(f"[ROMANCE] cannot read {ini}: {exc}; male NPC flirting stays off")
+        return False
+    if _ROMANCE_CACHE.get("stamp") != stamp:
+        import configparser
+        cp = configparser.ConfigParser(interpolation=None)
+        cp.read(ini, encoding="utf-8")
+        _ROMANCE_CACHE.update(stamp=stamp, on=cp.get("Romance", "MaleNpcsFlirt", fallback="0").strip() == "1")
+    return _ROMANCE_CACHE["on"]
+
+
+# Place situations from the base game, true in every vanilla playthrough (Oblivion.esm): Kvatch is a burnt ruin from
+# the start of the main quest and its survivors live in the camp on the road below (Hirtel's own package is
+# HirtelFleeFromKvatch). Keyed by town as the World Engine resolves it.
+_PLACE_SITUATIONS = {
+    "kvatch": ("What happened here (true, and on everyone's mind): Kvatch is gone. An Oblivion Gate tore open outside the "
+               "walls, Daedra poured through, burned the city and slaughtered most of its people. Everyone here is a "
+               "survivor in the refugee camp on the road below the smoking ruins: a few tents and a fire, almost nothing "
+               "saved, homes, family and livelihoods lost. They talk about grief, terror, who died and how, guilt at "
+               "surviving, anger at the Count's guard, whether to flee to Anvil or Skingrad, scarce food, nightmares, and "
+               "the comfort people take from each other. Never treat this as a market or an ordinary day."),
+}
+
+
+def oblivion_scene_rules(town: str, place: str) -> str:
+    """Situation facts + the Rated-M content rules for World Engine scenes and remarks."""
+    parts = []
+    for key in {str(town or "").lower(), str(place or "").lower()}:
+        if key in _PLACE_SITUATIONS:
+            parts.append(_PLACE_SITUATIONS[key])
+    parts.append("Let the people and place set the tone. Let rough speakers swear freely in ordinary banter as well "
+                 "as arguments. Use fuck, fucking, shit, damn, bastard and local curses without asterisks. "
+                 "A courtier might mutter 'damn' while a tired guard lets fly with 'For fuck’s sake!' "
+                 "Vary the wording and frequency by speaker. Consenting adults with mutual interest can be sexually "
+                 "explicit, playful or downright filthy in private. Keep violence entirely separate from sex. "
+                 "In scenes about danger or loss, allow graphic nonsexual horror, furious outbursts, gallows humor "
+                 "or a strange, unsettling reaction rooted in what the speaker knows. A survivor might joke bitterly "
+                 "about the smell of smoke while another cannot bear to discuss it. Find each speaker's own reaction. "
+                 "Keep ordinary exchanges ordinary when nothing calls for escalation. " +
+                 DIALOGUE_GROUNDING + " " + (_MALE_ON if _male_flirt_on() else _MALE_OFF))
+    return "\n".join(parts)
+
+
+def _grounding() -> str:
+    return DIALOGUE_GROUNDING + " " + (_MALE_ON if _male_flirt_on() else _MALE_OFF)
+
 
 MICRO_TAG_GUIDE = (
     "Optional trailing engine tags (append at most one or two at the very end of your spoken line ONLY when "
@@ -118,7 +224,8 @@ def load_system_prefix(prompt_path: Path | None, world_knowledge: WorldKnowledge
             custom = prompt_path.read_text(encoding="utf-8", errors="replace").strip()
             if custom:
                 base = custom
-        except OSError:
+        except OSError as _err:
+            _logging.getLogger("oblivion_bridge").warning("[prompts.py:185] failed: custom = prompt_path.read_text(encoding='utf-8', errors='replace').str: %r", _err)
             pass
     if world_knowledge and world_knowledge.enabled and world_knowledge.text:
         if world_knowledge.mode == "replace":
@@ -167,8 +274,8 @@ def _format_memories(
         vanilla_recent = [r for r in recent_rows[-5:] if r.get("kind") == "vanilla_dialog" and r.get("text")]
         if vanilla_recent:
             parts.append(
-                "Note on your recent dialogue-window words: You said those lines yourself and meant them "
-                "firsthand; follow on from them naturally if asked."
+                "You remember what you told the player in the dialogue window. Continue that thought naturally "
+                "if asked. Keep each speaker's words their own. A rumor you passed on is still a rumor."
             )
     out = "\n".join(parts)
     return out[:budget]
@@ -251,7 +358,7 @@ def _actor_dossier(
     effective_disp = max(0, min(100, actor.disposition + relationship_delta))
     tier, tier_hint = disposition_tier(effective_disp)
     agenda = role_agenda(actor, canon)
-    lines = [f"NPC: {actor.name} ({actor.race or 'Imperial'} {actor.sex or 'person'})"]
+    lines = [f"NPC: {actor.name} ({_race_or_missing(actor)} {actor.sex or 'person'})"]
     if canon:
         card = CanonIndex.format_card(canon, max_chars=260)
         if card:
@@ -308,7 +415,7 @@ def build_player_system(
     dm_note: str = "",
 ) -> str:
     """Build the immutable per-scene system prompt so llama-server reuses the KV cache."""
-    sections = [_with_setting_context(base_prefix), DIALOGUE_GROUNDING]
+    sections = [_with_setting_context(base_prefix), _grounding()]
     if actions_enabled:
         sections.append(MICRO_TAG_GUIDE)
     tod = time_of_day_label(world.game_hour)
@@ -324,8 +431,9 @@ def build_player_system(
         sections.append(f"DM Scene Direction: {dm_note[:320]}")
     if primary.awareness == SEES:
         seen_bits = describe_player_seen(world.player)
-        if world.player.factions:
-            seen_bits.append("Known affiliations: " + ", ".join(world.player.factions[:4]))
+        # Seeing a stranger does not reveal their hidden faction memberships.
+        # describe_standing below supplies fellow-membership/public ranks
+        # through the existing role-specific eligibility rules.
         if setting_profile is not None:
             standing = describe_standing(
                 primary.actor, world, setting_profile, canon_map.get(primary.actor.ref)
@@ -369,10 +477,16 @@ def build_player_system(
         sections.append("What everyone in Cyrodiil knows right now: " + " ".join(world_facts[:5]))
     if world_event_facts:
         sections.append("Recent Cyrodiil news & events you know: " + " ".join(world_event_facts[:4]))
-    if active_quests or world.player.active_quests:
-        q_items = [f"{q['title']} ({q['objective'][:80]})" for q in active_quests[:3]]
-        q_items.extend(list(world.player.active_quests[:3]))
-        sections.append("Active quests/tasks: " + "; ".join(q_items[:4]))
+    # The player's journal is world truth, not this actor's knowledge.
+    # A custom task is known by its actual recorded giver, not every NPC.
+    # When another speaker may interject, do not place private task details
+    # in their common model context.
+    known_tasks = [q for q in active_quests
+                   if str(q.get("giver_ref") or "").casefold() == primary.actor.ref.casefold()
+                   and primary.actor.ref and not secondary]
+    if known_tasks:
+        q_items = [f"{q['title']} ({q['objective'][:80]})" for q in known_tasks[:3]]
+        sections.append("Tasks this speaker personally gave: " + "; ".join(q_items))
     if legend and primary.awareness == SEES:
         leg = "; ".join(str(x.get("summary", ""))[:100] for x in legend[:2])
         if leg:
@@ -382,6 +496,7 @@ def build_player_system(
         if chr_lines:
             sections.append(f"Recent local happenings: {chr_lines}")
     sections = _npc_mind_system(sections, primary, world, chronicle)  # npc-engine
+    sections = sections + _world_mind(primary, world)  # world-engine
     return "\n\n".join(sections)[:9000]
 
 
@@ -407,6 +522,8 @@ def build_player_turn(
     delta_block: str = "",
     anti_repeat: str = "",
     lore_notes: list[str] | None = None,
+    remembered: list[dict[str, Any]] | None = None,
+    world_event_facts: list[str] | None = None,
     book_note: str = "",
     activity_note: str = "",
     max_sentences: int = 3,
@@ -414,7 +531,7 @@ def build_player_turn(
 ) -> str:
     """Build the compact per-turn user message appended to a KV-cached session."""
     lines: list[str] = [setting_descriptor()]
-    lore_notes = list(lore_notes or []) + _npc_mind_turn(primary, world, text)  # npc-engine
+    indexed_notes = _npc_mind_turn(primary, world, text)  # npc-engine
     if delta_block:
         lines.append(f"[Scene update: {delta_block}]")
     bodies_note = _bodies_note(world)
@@ -422,8 +539,16 @@ def build_player_turn(
         lines.append(f"[{bodies_note}]")
     if book_note:
         lines.append(book_note)
+    if indexed_notes:
+        lines.append("Speaker-scoped indexed game evidence: " + " | ".join(note[:280] for note in indexed_notes[:2]))
     if lore_notes:
         lines.append("Relevant Cyrodiil knowledge: " + " | ".join(note[:220] for note in lore_notes[:5]))
+    if world_event_facts:
+        lines.append("Current events known to this speaker: " + " | ".join(fact[:220] for fact in world_event_facts[:4]))
+    if remembered:
+        memory_note = _format_memories([], remembered, now_days=world.game_days, budget=480)
+        if memory_note:
+            lines.append("Speaker-specific recalled history (not new events): " + memory_note)
     if activity_note:
         lines.append(activity_note)
     lines.append(f"Awareness: {_awareness_instruction(primary, world, wary)}")
@@ -435,12 +560,35 @@ def build_player_turn(
     )
     lines.append(speaker_rule)
     lines.append("Answer the latest words or react to the current cue first. Carry the exchange forward without recapping earlier lines.")
+    lines.append("Never write lines for anyone outside the allowed speakers. Each person speaks only for themselves. "
+                 "Do not repeat a sentence already spoken in this talk.")
+    if not combat:
+        lines.append("Use the last exchange to resolve short follow-ups. Trust current observations over "
+                     "rumors. Ask for clarification when unsure and let your relationship shape your tone.")
+        if bystanders:
+            lines.append(f"{primary.actor.name} answers first. {bystanders[0].actor.name} may add a distinct "
+                         "perspective if relevant and within the sentence limit.")
     if anti_repeat:
         lines.append(anti_repeat)
     speaker_label = world.player.name if primary.awareness == SEES else "Unseen voice"
     loud_tag = f" ({loudness})" if loudness != "normal" else ""
     lines.append(f'{speaker_label}{loud_tag}: "{text.strip()}"')
     return "\n".join(lines)
+
+
+def player_identity_line(world: World) -> str:
+    """Who the player character is, so a line that mentions them never guesses their sex.
+
+    2026-12-07 (ported from New Vegas): overheard NPCs called a male player "that woman"; the prompt named the player
+    but never said who they are.
+    """
+    name = (world.player.name or "").strip()
+    sex = (world.player.sex or "").strip().lower()
+    if not name or sex not in ("male", "female", "m", "f"):
+        return ""
+    if sex.startswith("m"):
+        return f"{name} is the player character, a man: anyone who mentions {name} says he/him, never she/her."
+    return f"{name} is the player character, a woman: anyone who mentions {name} says she/her, never he/him."
 
 
 def build_radiant_prompt(
@@ -454,29 +602,37 @@ def build_radiant_prompt(
     player_noticed: bool,
     presence_rule: str = "",  # npc-engine: smart presence radius
     lines_target: int = 5,
+    place: str = "",
 ) -> tuple[str, str]:
     """Prompt for a 2-5 NPC spontaneous radiant conversation."""
     tod = time_of_day_label(world.game_hour)
-    loc = world.cell.name or "Cyrodiil"
+    loc = place or world.cell.name or "Cyrodiil"  # place: where the speakers stand
     system = (
-        f"{_with_setting_context(base_prefix)}\n\n{DIALOGUE_GROUNDING}\n\n"
+        f"{_with_setting_context(base_prefix)}\n\n{_grounding()}\n\n"
         "Write a spontaneous spoken conversation between Cyrodiil locals. No narration. "
         "Keep each speaker's role and occupation grounded: visitors, merchants, and patrons do not invite others in, offer stools, or act as hosts or innkeepers unless their own dossier says they run the place. "
-        "Have each line react to what was just said and add a fresh detail, opinion, or question."
+        "Have each line react to what was just said and add a fresh detail, opinion, or question. "
+        "The talk must fit where they are (the Location) and who they are: a guard talks about the watch and the town, a merchant about stock. "
+        "Mention only places, people and factions given here; never move the scene elsewhere or invent journeys, shipments or plots. "
+        "Do not default to money, prices or debts; vary the subject. Speak to each other as 'you', first names only, "
+        "and never mention the player unless they were noticed."
     )
     dossiers = []
     for actor in group:
         card = CanonIndex.format_card(canon_map.get(actor.ref) or {}, max_chars=180)
         bio = bio_map.get(actor.ref, "")[:140]
         bits = [b for b in (card, bio) if b]
-        dossiers.append(f"- {actor.name} ({actor.race or 'Imperial'}): " + ("; ".join(bits) if bits else role_agenda(actor)))
+        dossiers.append(f"- {actor.name} ({_race_or_missing(actor)}): " + ("; ".join(bits) if bits else role_agenda(actor)))
     eavesdrop = (
-        f"{world.player.name} is standing nearby in plain sight; one speaker may glance over or acknowledge them briefly."
+        f"{world.player.name} is nearby in plain sight; one speaker may give them a brief word about the matter at hand, never a remark that they are standing or waiting there."
         if player_noticed
         else "Nobody outside the group is listening; speak privately among yourselves."
     )
     if presence_rule:  # npc-engine: how present the player is decides how the group treats them
         eavesdrop = presence_rule
+    identity = player_identity_line(world) if player_noticed else ""
+    if identity:
+        eavesdrop = f"{eavesdrop}\n{identity}"
     names = ", ".join(a.name for a in group)
     user = (
         f"Location: {loc} ({tod}).\n"
@@ -500,18 +656,19 @@ def build_ambient_bark_prompt(
 ) -> tuple[str, str]:
     """Prompt for a single crisp ambient bark."""
     system = (
-        f"{_with_setting_context(base_prefix)}\n\n{DIALOGUE_GROUNDING}\n\n"
+        f"{_with_setting_context(base_prefix)}\n\n{_grounding()}\n\n"
         "Write ONE short in-character passing remark about the current cue. "
         "Keep the speaker's role and occupation grounded; visitors and patrons do not act like the innkeeper or host."
     )
     card = CanonIndex.format_card(canon or {}, max_chars=180)
     dossier = "; ".join(x for x in (card, bio[:140]) if x) or role_agenda(actor, canon)
     user = (
-        f"Speaker: {actor.name} ({actor.race or 'Imperial'} {actor.sex or 'person'}).\n"
+        f"Speaker: {actor.name} ({_race_or_missing(actor)} {actor.sex or 'person'}).\n"
         f"Profile: {dossier}\n"
         f"Location: {world.cell.name or 'Cyrodiil'} ({time_of_day_label(world.game_hour)}).\n"
         f"Cue: {cue}\n"
-        f"Output exactly one line: '{actor.name}: <one short spoken sentence>'."
+        + (f"{player_identity_line(world)}\n" if player_identity_line(world) else "")
+        + f"Output exactly one line: '{actor.name}: <one short spoken sentence>'."
     )
     return system, user
 
@@ -574,6 +731,8 @@ def build_speak_to_npcs_prompt(
         f"You are {p.name}, a level {p.level} {who}.",
         f"Location: {world.cell.name or 'the Cyrodiil wilds'} ({time_of_day_label(world.game_hour)}, {world.weather or 'clear'}).",
     ]
+    if any(getattr(a, "in_combat", False) for a in (world.actors or ())):
+        lines.append("A FIGHT IS HAPPENING RIGHT NOW. Speak like someone in the middle of it: short, urgent, about the fight.")
     if listener is not None:
         desc = ", ".join(b for b in (listener.race, listener.class_name) if b)
         lines.append(f"You are speaking TO {listener.name}" + (f" ({desc})" if desc else "")

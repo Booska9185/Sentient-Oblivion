@@ -8,11 +8,13 @@ Accepts both:
 - One-shot JSON diagnostic queries (``health``, ``capabilities``, ``smoke_test``).
 """
 from __future__ import annotations
+import logging as _logging
 
 import json
 import logging
 import socket
 import threading
+import time
 from typing import Any, Callable
 
 from . import console
@@ -141,6 +143,48 @@ class BridgeServer:
                 raise
             threading.Thread(target=self._handle_client, args=(client,), daemon=True).start()
 
+    # The socket reader must never stop reading: Oblivion's plugin used to write from the game's main thread, and
+    # while this thread ran scene logic the socket filled and the game froze for seconds (2026-12-15 15:28:02-06).
+    # Messages are handled on their own thread; a newer world snapshot replaces one not yet handled.
+    def _queue_message(self, msg: dict) -> None:
+        import collections
+        with self._msg_cond_lock():
+            q = self._msg_queue
+            if str(msg.get("type") or "") == "world":
+                for i, old in enumerate(q):
+                    if str(old.get("type") or "") == "world":
+                        q[i] = msg
+                        self._msg_cond.notify()
+                        return
+            q.append(msg)
+            self._msg_cond.notify()
+
+    def _msg_cond_lock(self):
+        if not hasattr(self, "_msg_cond"):
+            import collections
+            self._msg_cond = threading.Condition()
+            self._msg_queue = collections.deque()
+            threading.Thread(target=self._message_worker, name="plugin-messages", daemon=True).start()
+        return self._msg_cond
+
+    def _message_worker(self) -> None:
+        while not self._stop.is_set():
+            with self._msg_cond:
+                while not self._msg_queue and not self._stop.is_set():
+                    self._msg_cond.wait(0.5)
+                if not self._msg_queue:
+                    continue
+                msg = self._msg_queue.popleft()
+            started = time.monotonic()
+            try:
+                self.engine.handle_message(msg)
+            except Exception:
+                log.exception("Unhandled error processing plugin message %r", msg.get("type"))
+                console.feed(f"Error handling {msg.get('type', 'message')} (see bridge.log).", "error")
+            took = time.monotonic() - started
+            if took >= 1.0:
+                log.warning("Handling plugin message %r took %.1f s (the game no longer waits on it)", msg.get("type"), took)
+
     def _handle_client(self, client: socket.socket) -> None:
         registered = False
         session_end_seen = False
@@ -184,11 +228,7 @@ class BridgeServer:
                             self._plugin_clients.append(client)
                         log.info("Plugin persistent NDJSON client connected.")
                         console.feed("Oblivion plugin connected.", "quiet")
-                    try:
-                        self.engine.handle_message(msg)
-                    except Exception:
-                        log.exception("Unhandled error processing plugin message %r", msg.get("type"))
-                        console.feed(f"Error handling {msg.get('type', 'message')} (see bridge.log).", "error")
+                    self._queue_message(msg)
         except OSError as err:
             if registered and not self._stop.is_set():
                 log.warning("Plugin NDJSON socket error: %s", err)
@@ -207,7 +247,8 @@ class BridgeServer:
                     console.feed("Oblivion plugin disconnected; waiting for reconnect...", "warn")
             try:
                 client.close()
-            except OSError:
+            except OSError as _err:
+                _logging.getLogger("oblivion_bridge").warning("[server.py:210] failed: client.close(): %r", _err)
                 pass
 
     def stop(self) -> None:
@@ -215,7 +256,8 @@ class BridgeServer:
         if self._listener is not None:
             try:
                 self._listener.close()
-            except OSError:
+            except OSError as _err:
+                _logging.getLogger("oblivion_bridge").warning("[server.py:218] failed: self._listener.close(): %r", _err)
                 pass
             self._listener = None
         with self._clients_lock:
@@ -224,7 +266,8 @@ class BridgeServer:
         for sock in clients:
             try:
                 sock.close()
-            except OSError:
+            except OSError as _err:
+                _logging.getLogger("oblivion_bridge").warning("[server.py:227] failed: sock.close(): %r", _err)
                 pass
         if self.web_panel is not None:
             self.web_panel.stop()

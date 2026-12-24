@@ -1,6 +1,6 @@
 """Small, dependency-free bridge configuration.
 
-The local model is the default backend (`google/gemma-4-12b-qat` at `127.0.0.1:1234/v1`);
+The local model is the default backend (`google/gemma-4-e2b` at `127.0.0.1:1234/v1`);
 Gemini is an explicit opt-in. Hearing, scene, voice, hotkey, and Web Control
 Panel tuning live in OblivionAIChat.ini (or `plugin/build/OblivionAIChat.ini`
 while staged out of game).
@@ -103,7 +103,7 @@ class HotkeySettings:
 
 @dataclass(frozen=True)
 class BridgeConfig:
-    root: Path = field(default_factory=lambda: Path(__file__).resolve().parents[1])
+    root: Path = field(default_factory=lambda: Path(os.environ.get("SENTIENT_GAME_ROOT", str(Path(__file__).resolve().parents[2]))).resolve())
     host: str = "127.0.0.1"
     port: int = 17813
     web_panel_enabled: bool = True
@@ -111,7 +111,7 @@ class BridgeConfig:
     auto_open_browser: bool = True
     show_console: bool = True
     backend: str = "local"
-    model: str = "google/gemma-4-12b-qat"
+    model: str = "google/gemma-4-e2b"
     openai_base_url: str = "http://127.0.0.1:1234/v1"
     openai_api_key: str = ""
     gemini_api_key: str = ""
@@ -192,13 +192,13 @@ class BridgeConfig:
             auto_open_browser=_bool(setting("OBLIVION_AUTO_OPEN_BROWSER", "Bridge", "AutoOpenBrowser", "1"), True),
             show_console=_bool(setting("OBLIVION_SHOW_CONSOLE", "Bridge", "ShowConsole", "1"), True),
             backend=setting("OBLIVION_BACKEND", "Model", "Backend", "local").lower(),
-            model=setting("OBLIVION_MODEL", "Model", "Model", "google/gemma-4-12b-qat"),
+            model=setting("OBLIVION_MODEL", "Model", "Model", "google/gemma-4-e2b"),
             openai_base_url=setting("OBLIVION_OPENAI_BASE_URL", "Model", "OpenAIBaseURL", "http://127.0.0.1:1234/v1"),
             openai_api_key=setting("OBLIVION_OPENAI_API_KEY", "Model", "OpenAIAPIKey", ""),
             gemini_api_key=setting("OBLIVION_GEMINI_API_KEY", "Model", "GeminiAPIKey", ""),
             gemini_model=setting("OBLIVION_GEMINI_MODEL", "Model", "GeminiModel", "gemini-2.5-flash"),
             memory_dir=Path(_env("OBLIVION_MEMORY_DIR", str(plugin_dir / "Memories"))),
-            prompt_path=Path(_env("OBLIVION_PROMPT_FILE", str(game_root / "notes" / "oblivion_ai_prompt.txt"))),
+            prompt_path=Path(_env("OBLIVION_PROMPT_FILE", str(game_root / "Data" / "notes" / "oblivion_ai_prompt.txt"))),
             log_path=Path(setting("OBLIVION_BRIDGE_LOG", "Bridge", "Log", str(plugin_dir / "bridge.log"))),
             world_knowledge_path=Path(_env("OBLIVION_WORLD_KNOWLEDGE", str(plugin_dir / "world_knowledge.txt"))),
             max_history=int(setting("OBLIVION_MAX_HISTORY", "Memory", "MaxHistory", "12")),

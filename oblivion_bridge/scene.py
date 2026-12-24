@@ -8,6 +8,7 @@ ingestion, deterministic naming of generic NPCs, co-save timeline sync, and
 opportunistic idle-slot background NPC bio pre-generation.
 """
 from __future__ import annotations
+import logging as _logging
 
 import dataclasses
 import json
@@ -17,10 +18,11 @@ import re
 import threading
 import time
 from collections import deque
+from . import lore_check as _lore_check
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from . import console, fieldcraft
+from . import console, fieldcraft, grounded_idle
 from .actions import validate_action
 from .backends import StreamingBackend, choose_backend
 from .config import BridgeConfig
@@ -109,10 +111,14 @@ class ActiveScene:
     arrived: set[str] = field(default_factory=set)
     gather_started: float = 0.0
     walk_track: dict[str, tuple[tuple[float, float, float], float]] = field(default_factory=dict)
+    walk_origin: dict[str, tuple[float, float, float]] = field(default_factory=dict)
     last_hold: float = 0.0
     hold_targets: dict[str, str] = field(default_factory=dict)
-    end_pending_reason: str = ""
+    playing_line: int = 0
+    generation_finished: bool = False
     playback_until: float = 0.0
+    delivered_lines: int = 0
+    regular_bark: bool = False
 
 
 _PACKAGE_ACTIVITY_LABELS = {
@@ -133,6 +139,177 @@ _PACKAGE_ACTIVITY_LABELS = {
 
 # --- npc-engine: Sentient NPC Engine hooks (stamped by "Sentient NPC Engine/stamp.py"; see npc_mind.py) ---
 from . import npc_mind as _npc_mind
+
+
+
+def _group_place(engine, world, group) -> str:
+    """Where the speakers stand (their average position), described from the load order's map markers."""
+    try:
+        if world.cell.interior or not group:
+            return ""
+        xs = [a.pos[0] for a in group]; ys = [a.pos[1] for a in group]; zs = [a.pos[2] for a in group]
+        pos = (sum(xs) / len(xs), sum(ys) / len(ys), sum(zs) / len(zs))
+        return str(engine.map_markers.describe_location(world.cell, pos) or "")
+    except Exception as place_err:
+        print(f"[SCENE ERROR] Could not place the scene from the speakers' positions: {place_err}")
+        return ""
+
+def _scene_place(engine, world, group=()) -> str:
+    """A short place name for the AI DM: the cell's own name, else the nearest map marker (Kvatch refugee camp
+    is an unnamed wilderness cell, so the bare cell name left the AI with only "Cyrodiil" and it invented a market)."""
+    cell = world.cell
+    # Unnamed outdoor cells arrive named after the worldspace ("Cyrodiil", console "Location: Cyrodiil" at Kvatch camp).
+    if cell.name and (cell.interior or cell.name.lower() not in ("cyrodiil", "tamriel", (cell.worldspace_name or "").lower())):
+        return cell.name
+    if cell.interior:
+        return ""
+    # Exteriors: the nearest named map marker first. Returning the worldspace name for "in town" cells gave every
+    # Kvatch camp scene the place "Cyrodiil" (bridge.log 2026-12-15 17:09-17:13), and the model wrote market talk.
+    if cell.in_town and cell.worldspace_name and cell.worldspace_name.lower() not in ("cyrodiil", "tamriel"):
+        return cell.worldspace_name
+    from .cyrodiil_tracking import _best_marker_at
+    who = [a for a in group if a is not None] or [world.player]
+    x = sum(a.pos[0] for a in who) / len(who)
+    y = sum(a.pos[1] for a in who) / len(who)
+    at_name, around = _best_marker_at(engine.map_markers.markers, cell.worldspace, (x, y))
+    place = at_name or around or cell.worldspace_name
+    if not place:
+        log.warning("[PLACE] no map marker near (%.0f, %.0f) in %s; the AI DM gets no place name", x, y, cell.worldspace)
+    return place
+
+# --- world-engine: Sentient World Engine hooks (stamped by "Sentient World Engine/stamp_world.py") ---
+from . import world_adapter as _world
+
+_WORLD_KEY = {"key": "ob_default_main", "parent": ""}
+
+
+def _world_call(where: str, fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """A hook that only feeds the world: a failure is logged with its traceback and the bridge goes on."""
+    try:
+        return fn(*args, **kwargs)
+    except Exception as exc:
+        _world.we.log_error(where, exc)
+        return None
+
+
+def _world_setup(engine: "SceneEngine") -> None:
+    _world.start("oblivion", str(engine.config.root), log=lambda msg: log.info("%s", msg))
+
+
+def _world_info(actor: Any) -> dict:
+    return {"name": actor.name, "race": actor.race, "gender": actor.sex, "class": actor.class_name,
+            "type": "Creature" if actor.creature else "NPC", "raw_id": actor.base or actor.ref}
+
+
+def _world_observe(world: "World") -> None:
+    people = []
+    for a in world.actors:
+        if not a.name:
+            continue
+        people.append({"name": a.name, "race": a.race, "sex": a.sex, "role": a.class_name,
+                       "kind": "creature" if a.creature else "person", "dead": a.dead,
+                       "perceives": world.present(a) and distance(a.pos, world.player.pos) <= 1500.0,
+                       "game_id": a.base or a.ref,
+                       **({"house_goods": list(a.house_goods)} if a.house_goods is not None else {}),
+                       **({"factions": [f"{f.name}, {f.rank_title}" if f.rank_title else f"{f.name}, rank {f.rank}" for f in a.factions_detailed]} if a.factions_detailed else {})})
+    _world.engine().observe(_WORLD_KEY["key"], _WORLD_KEY["parent"], people=people[:40], place=world.cell.name,
+                            absolute_hours=world.game_days * 24.0 if world.game_days else None,
+                            tod=None if world.game_days else world.game_hour, weather=world.weather, indoors=world.cell.interior,
+                            player={"name": world.player.name, "sex": world.player.sex})
+
+
+def _world_band(world: "World", group: list) -> str:
+    """The presence band, the same way _npc_presence_rule decides it."""
+    from . import presence as _presence
+    p = world.player
+    gaps = [sum((a.pos[i] - p.pos[i]) ** 2 for i in range(3)) ** 0.5 for a in group]
+    dets = [a.player_detection for a in group]
+    reported = any(d.state or d.los for d in dets)
+    return _presence.band(min(gaps) if gaps else 9999.0, los=any(d.los for d in dets) if reported else None,
+                          detected=any(d.state >= 2 for d in dets) if reported else None,
+                          sneaking=p.sneaking, invisible=p.invisible, interior=world.cell.interior)
+
+
+def _ai_dm_llm(engine: "SceneEngine") -> Any:
+    """The AI DM's one short call, on the same local backend as the bios and the NPC engine."""
+    def call(system: str, user: str) -> str:
+        backend = engine._bio_backend_factory()
+        return "".join(backend.stream(system, user, max_tokens=400, first_token_timeout=25.0, total_timeout=45.0,
+                                       json_object=True))
+    return call
+
+
+def _ai_dm_info(engine: "SceneEngine", actor: Any) -> dict:
+    goods = list(actor.house_goods) if getattr(actor, "house_goods", None) else []
+    facs = []
+    for faction in getattr(actor, "factions_detailed", ()) or ():
+        title = faction.rank_title or f"rank {faction.rank}"
+        facs.append(f"{faction.name}, {title}")
+    return {**_world_info(actor), "bio": engine._bio_text_for(actor), "house_goods": goods, "factions": facs}
+
+
+def _radiant_director(engine, world, group, lines, scene):
+    """Snapshot bridge-owned data, then let the model worker plan off the game connection."""
+    from . import ai_dm
+    key = _WORLD_KEY["key"]
+    infos = [_world_info(a) for a in group]
+    cast = [_ai_dm_info(engine, a) for a in group]
+    band = _world_band(world, group)
+    place = _scene_place(engine, world, group)
+    chronicle = engine.memory.recent_chronicle(limit=3)
+    def direct(job, opened):
+        options = _world.scene_options(key, infos, {}, band, place=place)
+        def call(system, user):
+            text = "".join(engine._bio_backend_factory().stream(
+                system, user, max_tokens=400, first_token_timeout=25.0, total_timeout=45.0,
+                opened=opened, json_object=True))
+            if job.cancelled:
+                # The scheduler closed this stream because the scene was cancelled; the cut-off text is not a reply.
+                raise ai_dm.Cancelled()
+            return text
+        try:
+            result = ai_dm.direct_scene(cast, options, llm_call=call, place=place,
+                weather=_world.we.scene_weather(world.weather, world.cell.interior),
+                game_time=f"{world.game_hour:.0f}:00" if world.game_hour is not None else "",
+                presence=band, chronicle=chronicle)
+        except ai_dm.Cancelled:
+            log.info("[DM DIRECTOR] stopped: the scene it was planning was cancelled")
+            return None
+        with engine._lock:
+            if job.cancelled or engine.active_scene is not scene or key != _WORLD_KEY["key"]:
+                job.cancelled = True
+                return None
+            if result.get("error"):
+                # No fallback topic: a failed direction is an error and the scene ends (on_end -> "radiant-error").
+                from .backends import BackendError
+                raise BackendError(f"AI DM could not direct the scene: {result['error']}")
+            return _world.plan_listen(key, infos, {}, band, lines, place=place,
+                choice=result.get("choice"), direction=result.get("direction") or (), story=result.get("story"))
+    return direct
+
+
+def _world_plan_remark(engine: "SceneEngine", world: "World", actor: Any, presence: str) -> Any:
+    """Oblivion's AI DM directs one solo remark."""
+    from . import ai_dm
+    info = _world_info(actor)
+    place = _scene_place(engine, world, [actor])
+    options = _world.bark_options(_WORLD_KEY["key"], info, {}, presence, place=place)
+    call = ai_dm.direct_remark(_ai_dm_info(engine, actor), options, llm_call=_ai_dm_llm(engine),
+                               place=place, weather=_world.we.scene_weather(world.weather, world.cell.interior),
+                               game_time=f"{world.game_hour:.0f}:00" if world.game_hour is not None else "",
+                               presence=presence, chronicle=engine.memory.recent_chronicle(limit=3))
+    if call.get("error"):
+        raise _world.we.WorldEngineError(f"AI DM: {call['error']}")
+    return _world.plan_bark(_WORLD_KEY["key"], info, {}, presence, place=place,
+                            choice=call["choice"], angle=call["angle"])
+
+
+def _world_checkpoint(event: str, cp_id: str) -> None:
+    if not cp_id:
+        return
+    if event == "save":
+        _world.world_copied(_WORLD_KEY["key"], f"ob_cp_{cp_id}")
+# --- end world-engine ---
 
 
 def _npc_mind_setup(engine: "SceneEngine") -> None:
@@ -175,6 +352,13 @@ def _npc_mind_events(engine: "SceneEngine", events: list[Any], player_text: str 
                                   ev.name, ev.text, player_text, creature, default=ev.text)
             if not text:
                 continue
+            if world is not None and not (actor is not None and actor.creature):
+                request = {"active_cell": world.cell.name, "player_name": world.player.name,
+                           "nearby_entities": [{"name": a.name, "dead": a.dead, "race": a.race, "class": a.class_name}
+                                               for a in world.actors]}
+                text = _lore_check.validate(text, ev.name, world.world_id, request, world.cell.name)
+                if not text:
+                    continue
             if text != ev.text:
                 ev = dataclasses.replace(ev, text=text)
         out.append(ev)
@@ -202,12 +386,20 @@ def _npc_presence_rule(world: "World", group: list) -> str:
         return ""
 
 
-def _npc_mind_clean(events: list[Any]) -> list[Any]:
-    """Scene lines (radiant, overheard) get the engine's deterministic fixes only, no model review."""
+def _npc_mind_clean(world: "World | None", events: list[Any]) -> list[Any]:
+    """Scene lines (radiant, overheard, barks): the engine's deterministic fixes, then the lore/fact check."""
     out: list[Any] = []
     for ev in events:
-        if isinstance(ev, Spoken) and _npc_mind is not None:
-            text = _npc_mind.clean_spoken(ev.name, ev.text)
+        if isinstance(ev, Spoken):
+            text = _npc_mind.clean_spoken(ev.name, ev.text) if _npc_mind is not None else ev.text
+            actor = world.actor(ev.speaker) if world is not None else None
+            if text and world is not None and not (actor is not None and actor.creature):
+                request = {"active_cell": world.cell.name, "player_name": world.player.name,
+                           "nearby_entities": [{"name": a.name, "dead": a.dead, "race": a.race, "class": a.class_name}
+                                               for a in world.actors]}
+                text = _lore_check.validate(text, ev.name, world.world_id, request, world.cell.name)
+            if not text:
+                continue
             if text != ev.text:
                 ev = dataclasses.replace(ev, text=text)
         out.append(ev)
@@ -221,8 +413,6 @@ def _npc_mind_checkpoint(event: str, cp_id: str) -> None:
         return
     if event == "save":
         _npc_mind.safe(m.save_game, cp_id)
-    else:
-        _npc_mind.safe(m.set_save, f"{cp_id}~play", cp_id, True)
 # --- end npc-engine ---
 
 
@@ -251,6 +441,8 @@ class SceneEngine:
         rng: random.Random | None = None,
     ) -> None:
         self.config = config
+        from .npc_watch import NpcWatch
+        self.npc_watch = NpcWatch(config.log_path) if config.log_path else None
         self._emit_fn = emit
         self._clock = clock
         self._rng = rng or random.Random()
@@ -274,11 +466,14 @@ class SceneEngine:
         # background path so bios never depend on a cloud service.
         self._bio_backend: StreamingBackend | None = None
         self._configure_bio_backend(config)
+        _lore_check.configure(config.root)
         _npc_mind_setup(self)  # npc-engine
+        _world_setup(self)  # world-engine
 
         mem_dir = config.memory_dir or (config.root / "Data" / "OBSE" / "Plugins" / "OblivionAIChat" / "Memories")
         self.memory = MemoryStore(mem_dir)
         self.canon = get_canon_index(config.root)
+        self.memory.set_known_names(list(self.canon.by_name.keys()))  # canon NPC names, for memory tags
         self.curated_lore = get_curated_lore(config.root)
         self.notable_bios = get_notable_bios(config.root)
         self.action_lookup = get_action_lookup(config.root)
@@ -295,6 +490,11 @@ class SceneEngine:
         self.worker = ModelWorker(self._backend_factory)
 
         self.identity = Player()
+        self._native_session_token = ""
+        self._native_context_ready = False
+        self._native_loaded_checkpoint = ""
+        self._legacy_checkpoint_reset_pending = False
+        self._legacy_checkpoint_reset_at = -1e9
         self.world: World | None = None
         self._last_world_at = 0.0
         self._last_world_mono = 0.0
@@ -316,12 +516,15 @@ class SceneEngine:
         self._last_speaker_ref = ""
         self._last_speaker_at = -1e9
         self._speak_pending = False  # an O (Speak to NPCs) line is being written
+        self._auto_talk_6 = False
         self._last_bystander_chime_at = -1e9
         self._last_bio_attempt_at = -1e9
         self._bio_dirty: set[str] = set()
         self._bio_inflight: set[str] = set()
         self._gaze_since: dict[str, float] = {}
         self._greeted_until: dict[str, float] = {}
+        # Groups before barks: a solo bark only after 6 group conversations, from a bystander, and only if heard.
+        self._group_talks_since_bark = 0
         self._pending_offer: PendingOffer | None = None
         self._pending_lines: dict[int, dict[str, Any]] = {}
         self._recent_events: deque[dict[str, Any]] = deque(maxlen=80)
@@ -460,6 +663,11 @@ class SceneEngine:
                 self._on_heard(raw)
             elif mtype == "said":
                 self._on_said(raw)
+            elif mtype == "playback_finished":
+                scene = self.active_scene
+                if (scene and scene.kind in {"radiant", "auto"} and scene.scene_id == raw.get("scene")
+                        and scene.gen == raw.get("gen") and scene.playing_line == raw.get("line_id")):
+                    scene.playing_line = 0
             elif mtype == "hotkey":
                 self._on_hotkey(raw)
             elif mtype == "vanilla_dialog":
@@ -571,7 +779,36 @@ class SceneEngine:
             except ValueError as err:
                 self.backend_problem = str(err)
 
+    def _attest_native_context(self, raw: dict[str, Any], *, load: bool = False) -> None:
+        """One exact current session; unknown co-save or missing legacy identity never inherits another playthrough."""
+        wid = str(raw.get("world_id") or self.memory.active_world_id).strip()[:80]
+        token = str(raw.get("session_id") or "").strip()[:80]
+        cp = str(raw.get("loaded_checkpoint_id") or (raw.get("checkpoint_id") if load else "") or "").strip()[:80]
+        day = float(raw.get("game_days") or (self.world.game_days if self.world else 0.0))
+        if not token and not raw.get("world_id") and not load:
+            return  # old non-world diagnostics have no authority to change durable context
+        if token and self._native_context_ready and token == self._native_session_token and wid == self.memory.active_world_id and cp == self._native_loaded_checkpoint:
+            return
+        if not token and not load and self._native_context_ready and wid == self.memory.active_world_id:
+            return
+        old=(self.memory.active_world_id,self.memory.active_timeline_id)
+        # Cancel stale model/voice callbacks on the old context before moving its persistent branch.
+        self._reset_runtime_state();self.world=None
+        if token:
+            result=self.memory.open_native_session(token,world_id=wid,checkpoint_id=cp,game_days=day)
+        else:
+            result=self.memory.sync_checkpoint_load(cp if load else "",world_id=wid,game_days=day)
+        now=(self.memory.active_world_id,self.memory.active_timeline_id)
+        self._native_session_token=token;self._native_loaded_checkpoint=cp;self._native_context_ready=True
+        key=f"ob_{now[0]}_{now[1]}";parent=f"ob_cp_{cp}" if result.get("known_checkpoint") and cp else ""
+        if old!=now or _WORLD_KEY["key"]!=key:
+            _WORLD_KEY.update(key=key,parent=parent)
+            mind=_npc_mind.mind()
+            if mind is not None:
+                _npc_mind.safe(mind.set_save,key,cp if parent else "",bool(result.get("branched")))
+
     def _on_hello(self, raw: dict[str, Any]) -> None:
+        self._auto_talk_6 = raw.get("auto_talk_turns") == 6
         self.identity = parse_identity(raw.get("player"))
         self._mic_active = bool(raw.get("mic_enabled", self.config.mic_enabled))
         self.world = None
@@ -588,10 +825,7 @@ class SceneEngine:
         self._ref_to_base.clear()
         self._bio_dirty.clear()
         self._bio_inflight.clear()
-        world_id = str(raw.get("world_id") or "").strip()
-        timeline_id = str(raw.get("timeline_id") or "").strip()
-        if world_id or timeline_id:
-            self.memory.set_context(world_id or self.memory.active_world_id, timeline_id or self.memory.active_timeline_id)
+        self._attest_native_context(raw)
         console.feed(
             f"In-game session ready as {self.identity.name} ({self.identity.race or 'Cyrodiil'}).",
             "quiet",
@@ -602,6 +836,7 @@ class SceneEngine:
         )
 
     def _on_world(self, raw: dict[str, Any]) -> None:
+        self._attest_native_context(raw)
         now = self._clock()
         world_gap = (now - self._last_world_mono) if self._last_world_mono > 0.0 else 0.0
         self._last_world_mono = now
@@ -615,6 +850,7 @@ class SceneEngine:
         self._last_world_cell = world.cell.name
         self._menu_open = world.player.menu_open
         self.awareness.observe(world, now)
+        _world_call("world observe", _world_observe, world)  # world-engine
         mind = _npc_mind.mind()
         if mind and prev is not None and prev.cell.name != world.cell.name:
             for actor in world.actors:
@@ -664,6 +900,11 @@ class SceneEngine:
             for ref in list(scene.out_of_range_since):
                 scene.out_of_range_since[ref] += world_gap
 
+        if self.npc_watch is not None:
+            try:
+                self.npc_watch.observe(world, self.active_scene, now)
+            except OSError as exc:
+                log.error("[NPC WATCH] could not write npc_watch.log: %s", exc)
         # Monitor active scene health (separation, death, idle); combat does not cancel spoken AI scenes.
         if self.active_scene is not None:
             self._check_active_scene(world, now)
@@ -678,6 +919,13 @@ class SceneEngine:
         pending_lines = any(meta.get("scene") == scene.scene_id for meta in self._pending_lines.values())
         if self._menu_open:
             return
+        if scene.kind == "auto":
+            if not self._auto_cast_current(world, scene):
+                self._finish_scene("auto-cast-unavailable")
+            elif (scene.generation_finished and not pending_lines and not scene.playing_line
+                  and now >= scene.playback_until):
+                self._finish_scene("complete", emit_cancel=False)
+            return
         if scene.kind == "radiant" and scene.phase == "gathering":
             self._check_gathering(world, now, scene)
             return
@@ -686,15 +934,30 @@ class SceneEngine:
             if any(actor is not None and actor.dead for actor in participant_states):
                 self._finish_scene("actor-dead")
                 return
-            job_running = scene.job is not None and scene.job.ended_at is None and not scene.job.cancelled
-            if scene.end_pending_reason or (scene.job is not None and scene.job.ended_at is not None):
-                if job_running or pending_lines or now < scene.playback_until:
-                    if now - scene.last_hold >= 2.0:
-                        scene.last_hold = now
-                        self._reassert_scene_holds(world, scene)
-                    return
-                self._finish_scene(scene.end_pending_reason or "complete")
+            # A completed generation may still have queued audio. Validate the
+            # cast before keeping it staged, even while those lines play.
+            if any(a is None or not world.present(a) for a in participant_states):
+                self._finish_scene("left")
                 return
+            if any(a.package in {"ambush", "fleenotcombat", "accompany"} for a in participant_states):
+                self._finish_scene("route-resumed")
+                return
+            # Hearing rule: once going, a scene never stops because the player walked away; the voice fades.
+            _apart = [(a, b, distance(a.pos, b.pos)) for i, a in enumerate(participant_states)
+                      for b in participant_states[i+1:]]
+            if any(gap > self.config.scene.radiant_separation_units for _a, _b, gap in _apart):
+                log.info("Radiant scene %s separated: %s (limit %.0f)", scene.scene_id,
+                         "; ".join(f"{x.name}<->{y.name} {g:.0f} units" for x, y, g in _apart),
+                         self.config.scene.radiant_separation_units)
+                self._finish_scene("separated")
+                return
+            # on_end flushes the parser after the worker sets ended_at.
+            # Wait for both that flush and native playback of the final turn.
+            if (scene.generation_finished and not pending_lines and not scene.playing_line
+                    and now >= scene.playback_until):
+                self._finish_scene("complete", emit_cancel=False)
+                self.scheduler.next_at = now
+            return
         if (
             now - scene.last_activity >= self.config.scene.scene_idle_seconds
             and not self.worker.busy
@@ -712,24 +975,7 @@ class SceneEngine:
                 continue
             alive.append(actor)
 
-        if scene.kind == "radiant":
-            if len(alive) < 2:
-                self._end_scene("left")
-                return
-            if now - scene.last_hold >= 2.0:
-                # Re-assert the hold frequently; vanilla travel packages can otherwise resume between turns.
-                scene.last_hold = now
-                self._reassert_scene_holds(world, scene, alive)
-            # End radiant talk if participants separate > radiant_separation_units or player leaves earshot.
-            for idx, a in enumerate(alive):
-                for b in alive[idx + 1 :]:
-                    if distance(a.pos, b.pos) > self.config.scene.radiant_separation_units:
-                        self._end_scene("separated")
-                        return
-            if all(player_hears_npc(world, a, self.config.scene) is None for a in alive):
-                self._end_scene("player-left")
-                return
-        elif scene.kind == "player":
+        if scene.kind == "player":
             if not alive:
                 self._end_scene("left")
                 return
@@ -759,13 +1005,6 @@ class SceneEngine:
         scene = self.active_scene
         if scene is None:
             return
-        if scene.kind == "radiant" and scene.phase == "talk":
-            job_running = scene.job is not None and scene.job.ended_at is None and not scene.job.cancelled
-            pending_lines = any(meta.get("scene") == scene.scene_id for meta in self._pending_lines.values())
-            if job_running or pending_lines or self._clock() < scene.playback_until:
-                scene.end_pending_reason = scene.end_pending_reason or reason
-                log.info("Radiant scene %s draining generated lines before release (%s)", scene.scene_id, reason)
-                return
         self._finish_scene(reason, emit_cancel=emit_cancel)
 
     def _cancel_scene_voice(self, scene: ActiveScene, reason: str) -> None:
@@ -775,10 +1014,26 @@ class SceneEngine:
         }
         self._emit({"type": "cancel", "scene": scene.scene_id, "gen": scene.gen, "reason": reason})
 
+    _END_WORDS = {
+        "actor-dead": "someone in it died", "anchor-left": "the one they were meeting left",
+        "anchor-unavailable": "the one they were meeting got busy or out of earshot",
+        "cast-unavailable": "nobody left who could talk", "cell-change": "you changed area",
+        "could-not-meet": "they could not reach each other in time", "complete": "finished",
+        "idle": "went quiet", "left": "they walked off", "out-of-range": "out of range",
+        "player-joined": "you joined in", "player-spoke": "you spoke", "player-talk": "you started talking",
+        "radiant-error": "an error (see bridge.log)", "route-resumed": "they went back to their routine",
+        "separated": "they drifted apart", "world-engine-error": "a world engine error (see bridge.log)",
+    }
+
     def _finish_scene(self, reason: str, *, emit_cancel: bool = True) -> None:
         scene = self.active_scene
         if scene is None:
             return
+        if scene.kind == "radiant":
+            if reason == "complete" and scene.delivered_lines >= 2:
+                self._group_talks_since_bark += 1
+            # Key-step indicator (corner notice): every radiant scene says how it ended.
+            self._notice(f"Conversation ended: {self._END_WORDS.get(reason, reason)}")
         if scene.job is not None:
             self.worker.cancel(scene.job)
         if emit_cancel:
@@ -884,7 +1139,7 @@ class SceneEngine:
 
         # Interrupt any prior radiant or player generation immediately.
         if self.active_scene is not None:
-            if self.active_scene.kind in {"radiant", "bark"}:
+            if self.active_scene.kind in {"radiant", "bark", "auto"}:
                 self._finish_scene("player-joined")
             elif self.active_scene.job is not None:
                 self.worker.cancel(self.active_scene.job)
@@ -908,7 +1163,7 @@ class SceneEngine:
             active_bystanders = [invited] if invited and invited.actor.ref != primary.actor.ref else []
             secondary = active_bystanders
         else:
-            active_bystanders = bystanders[:1] if allow_chime else []
+            active_bystanders = bystanders[:1] if allow_chime and not addressing.exact_name else []
             secondary = list(addressing.addressed[1:2]) + active_bystanders
 
         # Keep scene ID if continuing with the same primary speaker; otherwise start a fresh scene.
@@ -1012,8 +1267,11 @@ class SceneEngine:
         for h in all_panel:
             bio_map[h.actor.ref] = self._bio_text_for(h.actor, own_world=own_world)
             rel_map[h.actor.ref] = int(self.memory.get_relationship(h.actor.ref).get("disposition_delta", 0))
-            perm_map[h.actor.ref] = self.memory.get_permanent_memories(h.actor.ref, limit=6)
             recent_map[h.actor.ref] = self.memory.recent(h.actor.ref, min(6, self.config.max_history))
+            _others = [o.actor.name for o in all_panel if o is not h]
+            _recalled = self.memory.recall(h.actor.ref, names=_others, text=text,
+                                           exclude=[r.get("text") for r in recent_map[h.actor.ref]])
+            perm_map[h.actor.ref] = self.memory.get_permanent_memories(h.actor.ref, limit=6)[:2] + _recalled
 
         location_desc, world_facts, event_facts, lore_notes, book_note, dm_note = self._prepare_scene_lore(
             primary=primary,
@@ -1047,11 +1305,15 @@ class SceneEngine:
             dm_note=dm_note,
         )
 
+        if grounded_idle.enabled(self.config):
+            system_candidate += "\n" + grounded_idle.RULES + "\n" + grounded_idle.facts(world,[primary.actor])
         session_key = f"scene:{scene.scene_id}:{primary.actor.ref}"
         snap = TurnSnapshot(
             cell_name=world.cell.name,
             disposition=primary.actor.disposition + rel_map.get(primary.actor.ref, 0),
             awareness=primary.awareness,
+            speaker_scope=tuple(sorted((h.actor.ref, h.awareness) for h in all_panel)),
+            lore_generation=_lore_check.current_generation(),
             weather=world.weather,
             weapon_out=world.player.weapon_out,
             in_combat=primary.actor.in_combat,
@@ -1135,6 +1397,8 @@ class SceneEngine:
             delta_block=delta_block,
             anti_repeat=anti_repeat,
             lore_notes=lore_notes,
+            remembered=perm_map.get(primary.actor.ref),
+            world_event_facts=event_facts,
             book_note=book_note,
             activity_note=activity_note,
             max_sentences=max_sentences,
@@ -1161,8 +1425,12 @@ class SceneEngine:
             nonlocal feature_sent
             for ev in events:
                 if isinstance(ev, Spoken):
+                    actor_obj = world.actor(ev.speaker)
+                    if grounded_idle.enabled(self.config) and (actor_obj is None or grounded_idle.unsupported(ev.text, grounded_idle.facts(world,[actor_obj]))):
+                        self._notice("Rejected an unsupported factual claim in dialogue.")
+                        continue
                     scene.emitted_lines += 1
-                    actor_obj = world.actor(ev.speaker) or primary.actor
+                    actor_obj = actor_obj or primary.actor
                     self._line_seq += 1
                     line_id = self._line_seq
                     if ev.speaker in {b.actor.ref for b in active_bystanders}:
@@ -1206,11 +1474,19 @@ class SceneEngine:
             with self._lock:
                 if self.active_scene is None or self.active_scene.scene_id != scene_id or self.active_scene.gen != gen:
                     return False
+                if snap.lore_generation is None or _lore_check.current_generation() != snap.lore_generation:
+                    log.warning("SENTIENT_LORE_DEFERRED: conversation generation no longer attested")
+                    return False
                 handle_events(_npc_mind_events(self, parser.feed(piece)))
                 return not parser.stopped
 
         def on_end(job: Job, error: str) -> None:
             with self._lock:
+                if snap.lore_generation is None or _lore_check.current_generation() != snap.lore_generation:
+                    self.sessions.drop(session_key)
+                    if self.active_scene is not None and self.active_scene.scene_id == scene_id:
+                        self._end_scene("lore-generation-unavailable", emit_cancel=False)
+                    return
                 if not job.cancelled:
                     handle_events(_npc_mind_events(self, parser.finish()))
                     if reply_chunks:
@@ -1241,7 +1517,19 @@ class SceneEngine:
         speakers_map: dict[str, str],
         emitted_actions: list[dict[str, Any]],
     ) -> None:
-        speaker_name = speakers_map.get(ev.speaker, "NPC")
+        # The provider cannot choose a different live object or act after
+        # the captured scene has become stale.
+        latest = self.world
+        actor = latest.actor(ev.speaker) if latest is not None else None
+        if (ev.speaker not in speakers_map or latest is None or actor is None
+                or latest.cell.space != world.cell.space or not latest.present(actor)):
+            log.warning("SENTIENT_REJECT_ACTION: invalid/stale speaker %s for %s", ev.speaker, ev.action_type)
+            return
+        speaker_name = speakers_map[ev.speaker]
+        if ev.action_type in {"AddItem", "RemoveItem"}:
+            # Legacy Action JSON may otherwise bypass the explicit Y/N gate.
+            log.warning("SENTIENT_REJECT_ACTION: direct item mutation from %s", ev.speaker)
+            return
         self._mark_bio_dirty(ev.speaker)
         emitted_actions.append({"action_type": ev.action_type, "args": ev.args, "summary": ev.summary})
 
@@ -1294,7 +1582,15 @@ class SceneEngine:
             self._notice(f"New task from {speaker_name}: {ev.args.get('title', '')}")
             return
         if ev.action_type == "CompleteQuest":
-            if self.memory.update_custom_quest(str(ev.args.get("title", "")), status="completed"):
+            title = str(ev.args.get("title", "")).strip()
+            eligible = [q for q in self.memory.list_custom_quests(status="active")
+                        if str(q.get("title", "")).casefold() == title.casefold()
+                        and str(q.get("giver_ref", "")).casefold() == ev.speaker.casefold()
+                        and q.get("timeline_id") == self.memory.active_timeline_id]
+            if len(eligible) != 1:
+                log.warning("SENTIENT_REJECT_ACTION: unverified task giver/timeline for %s", title)
+                return
+            if self.memory.update_custom_quest(eligible[0]["id"], status="completed"):
                 self.memory.set_legend(
                     f"quest:{str(ev.args.get('title', '')).lower()[:40]}",
                     f"Completed '{ev.args.get('title', '')}' for {speaker_name}.",
@@ -1338,9 +1634,23 @@ class SceneEngine:
     def _on_said(self, raw: dict[str, Any]) -> None:
         line_id = int(raw.get("line_id") or 0)
         started = bool(raw.get("started", True))
-        meta = self._pending_lines.pop(line_id, None)
+        meta = self._pending_lines.get(line_id)
         if meta is None:
             return
+        if meta.get("auto_batch"):
+            scene = self.active_scene
+            if (scene is None or scene.kind != "auto" or scene.scene_id != meta["scene"]
+                    or raw.get("scene") != meta["scene"] or raw.get("gen") != meta["gen"]):
+                return  # stale/wrong native acknowledgement cannot consume or commit a line
+            prior = min((i for i,m in self._pending_lines.items() if m.get("scene")==scene.scene_id), default=line_id)
+            if prior != line_id:
+                return  # native batch acknowledgements must retain exact order
+            if raw.get("started") is not True or raw.get("reports_finish") is not True:
+                self._finish_scene("auto-native-rejected")
+                return
+            if raw.get("reports_finish"):
+                scene.playing_line = line_id
+        self._pending_lines.pop(line_id, None)
         if not started:
             scene_id = meta["scene"]
             if self.active_scene is not None and self.active_scene.scene_id == scene_id:
@@ -1351,6 +1661,12 @@ class SceneEngine:
             loud = str(meta.get("loudness") or "").strip()
             label = f"{meta['name']} ({loud})" if loud else meta["name"]
             console.feed(f'{label}: "{meta["text"]}"', "player")
+            if meta.get("auto_batch") and self.active_scene is not None and self.world is not None:
+                for ref in self.active_scene.participants:
+                    a = self.world.actor(ref)
+                    if a and self.world.present(a) and not a.dead and player_hears_npc(self.world,a,self.config.scene)==WORDS:
+                        self.memory.append(ref, kind="heard", speaker=meta["name"], speaker_ref=meta["speaker"],
+                                           text=meta["text"], scene=meta["scene"],game_days=meta["game_days"])
             scene_id = meta["scene"]
             if self.active_scene is not None and self.active_scene.scene_id == scene_id:
                 self.active_scene.last_activity = self._clock()
@@ -1359,6 +1675,19 @@ class SceneEngine:
                     self._clock() + max(0.0, float(raw.get("seconds") or 0.0)) + 0.5,
                 )
             return
+        if self.active_scene and self.active_scene.scene_id == meta["scene"]:
+            self.active_scene.delivered_lines += 1
+            if self.active_scene.kind == "bark" and self.active_scene.regular_bark:
+                self._group_talks_since_bark = 0
+        if (self.active_scene and self.active_scene.kind == "radiant"
+                and self.active_scene.scene_id == meta["scene"] and raw.get("reports_finish")):
+            self.active_scene.playing_line = line_id
+        if meta.get("world_turn"):
+            plan, said, turn = meta["world_turn"]
+            if turn >= len(said):
+                said.extend([None] * (turn - len(said)))
+                said.append({"speaker": meta["name"], "text": meta["text"]})
+                _world_call("world consequences", plan.delivered, list(said))
         prefix = str(meta.get("console_prefix", ""))
         console.feed(f"{prefix}{meta['name']}: {meta['text']}", "npc")
         speaker_ref = meta["speaker"]
@@ -1434,6 +1763,8 @@ class SceneEngine:
 
         if self.active_scene is not None and self.active_scene.scene_id == scene_id:
             self.active_scene.last_activity = self._clock()
+            if self.active_scene.kind == "radiant" and raw.get("reports_finish"):
+                return
             self.active_scene.playback_until = max(
                 self.active_scene.playback_until,
                 self._clock() + max(0.0, float(raw.get("seconds") or 0.0)) + 0.5,
@@ -1526,7 +1857,7 @@ class SceneEngine:
             self._stage_actors([target.ref], "player")
         self._set_chatter_suppressed(True)
         self._emit({"type": "mic_set", "enabled": True})
-        console.feed(f"[K] Talking to {target.name} ({target.race or 'NPC'}) — mic enabled.", "quiet")
+        console.feed(f"[K] Talking to {target.name} ({target.race or 'NPC'}) â€” mic enabled.", "quiet")
 
         primary = Hearer(
             actor=target,
@@ -1540,8 +1871,9 @@ class SceneEngine:
         self._mark_bio_dirty(target.ref)
         bio_map = {target.ref: self._bio_text_for(target, own_world=own_world)}
         rel_map = {target.ref: int(self.memory.get_relationship(target.ref).get("disposition_delta", 0))}
-        perm_map = {target.ref: self.memory.get_permanent_memories(target.ref, limit=6)}
         recent_map = {target.ref: self.memory.recent(target.ref, min(6, self.config.max_history))}
+        perm_map = {target.ref: self.memory.get_permanent_memories(target.ref, limit=6)[:2] + self.memory.recall(
+            target.ref, names=[target.name], exclude=[r.get("text") for r in recent_map[target.ref]])}
 
         location_desc, world_facts, event_facts, lore_notes, _book_note, dm_note = self._prepare_scene_lore(
             primary=primary,
@@ -1573,11 +1905,15 @@ class SceneEngine:
             world_event_facts=event_facts,
             dm_note=dm_note,
         )
+        if grounded_idle.enabled(self.config):
+            system_candidate += "\n" + grounded_idle.RULES + "\n" + grounded_idle.facts(world,[target])
         session_key = f"scene:{scene.scene_id}:{target.ref}"
         snap = TurnSnapshot(
             cell_name=world.cell.name,
             disposition=target.disposition + rel_map[target.ref],
             awareness=SEES,
+            speaker_scope=((target.ref, SEES),),
+            lore_generation=_lore_check.current_generation(),
             weather=world.weather,
             weapon_out=world.player.weapon_out,
             in_combat=target.in_combat,
@@ -1585,6 +1921,8 @@ class SceneEngine:
         )
         session, _first, delta_block = self.sessions.open_or_continue(session_key, system_candidate, snap)
         greet_prompt = f"{world.player.name} steps up to talk to you. Give a brief, natural in-character greeting (1-2 sentences)."
+        if grounded_idle.enabled(self.config):
+            greet_prompt += " Welcome the person in your own voice and ask what brings them here. Begin with a greeting or useful question, not a report of what you just did or who was here before. Use only the observed role, place, and authored affordances."
         user_turn = build_player_turn(
             text=greet_prompt,
             loudness="normal",
@@ -1595,6 +1933,8 @@ class SceneEngine:
             delta_block=delta_block,
             anti_repeat=self.sessions.anti_repetition_hint(session_key),
             lore_notes=lore_notes,
+            remembered=perm_map.get(target.ref),
+            world_event_facts=event_facts,
             max_sentences=2,
             combat=target.in_combat,
         )
@@ -1615,6 +1955,9 @@ class SceneEngine:
         def handle_events(events: list[Any]) -> None:
             for ev in events:
                 if isinstance(ev, Spoken):
+                    if grounded_idle.enabled(self.config) and grounded_idle.unsupported(ev.text, grounded_idle.facts(world,[target])):
+                        self._notice("Rejected an unsupported factual claim in dialogue.")
+                        continue
                     scene.emitted_lines += 1
                     self._line_seq += 1
                     line_id = self._line_seq
@@ -1651,11 +1994,19 @@ class SceneEngine:
             with self._lock:
                 if self.active_scene is None or self.active_scene.scene_id != scene_id or self.active_scene.gen != gen:
                     return False
+                if snap.lore_generation is None or _lore_check.current_generation() != snap.lore_generation:
+                    log.warning("SENTIENT_LORE_DEFERRED: conversation generation no longer attested")
+                    return False
                 handle_events(_npc_mind_events(self, parser.feed(piece)))
                 return not parser.stopped
 
         def on_end(job: Job, error: str) -> None:
             with self._lock:
+                if snap.lore_generation is None or _lore_check.current_generation() != snap.lore_generation:
+                    self.sessions.drop(session_key)
+                    if self.active_scene is not None and self.active_scene.scene_id == scene_id:
+                        self._end_scene("lore-generation-unavailable", emit_cancel=False)
+                    return
                 if not job.cancelled:
                     handle_events(_npc_mind_events(self, parser.finish()))
                     if reply_chunks:
@@ -1697,6 +2048,11 @@ class SceneEngine:
         if not self.config.actions_enabled:
             self._notice("Accepted in spirit (enable [Actions] Enabled=1 in OblivionAIChat.ini for inventory transfers).")
             return
+        current_actor = self.world.actor(offer.speaker_ref) if self.world else None
+        if (current_actor is None or not self.world.present(current_actor)
+                or self._clock() > offer.expires_at):
+            self._notice("Exchange cancelled: the speaker is no longer available.")
+            return
         resolved_form = self.action_lookup.resolve_item(offer.item)
         if not resolved_form:
             self._notice(f"Could not find Oblivion item '{offer.item}' in ESM records.")
@@ -1708,16 +2064,12 @@ class SceneEngine:
                 "speaker": offer.speaker_ref,
                 "action_type": action_type,
                 "args": {"form_id": resolved_form, "count": offer.count},
-                "summary": f"{'Received' if offer.kind == 'give' else 'Gave'} {offer.count}x {offer.item}",
+                "summary": f"Requested exchange of {offer.count}x {offer.item}",
             }
         )
-        self.memory.add_permanent_memory(
-            offer.speaker_ref,
-            f"{'Gave' if offer.kind == 'give' else 'Received'} {offer.count}x {offer.item} with {self.identity.name}.",
-            importance=6,
-            game_days=self.world.game_days if self.world else 0.0,
-        )
-        self._notice(f"{'Accepted' if offer.kind == 'give' else 'Handed over'} {offer.count}x {offer.item}.")
+        # The current native wire has no action-result receipt. A submitted
+        # mutation is not proof that either actor's inventory changed.
+        self._notice(f"Exchange requested: {offer.count}x {offer.item}. Engine result unverified.")
 
     def _toggle_listen_in(self) -> None:
         if self.world is None or self._menu_open:
@@ -1803,6 +2155,110 @@ class SceneEngine:
         addressing = resolve_addressees("", hearers, world.player, active_partner, self.config.scene)
         return addressing.addressed[0].actor if addressing is not None and addressing.addressed else None
 
+    def _auto_cloud_provider(self) -> bool:
+        from urllib.parse import urlsplit
+        return self.config.backend == "gemini" or (
+            self.config.backend in {"openai", "openai_compat"}
+            and urlsplit(self.config.openai_base_url).hostname == "openrouter.ai"
+            and self.config.model.endswith(":free"))
+
+    def _auto_cast_current(self, world: World, scene: ActiveScene) -> bool:
+        return (world.cell.space == scene.cell_space and not world.player.in_combat
+                and all((a := world.actor(ref)) is not None and world.present(a) and not a.dead
+                        and not a.sleeping and not a.in_combat and not a.creature
+                        and player_hears_npc(world, a, self.config.scene) == WORDS
+                        for ref in scene.participants))
+
+    def _trigger_auto_talk_batch(self) -> None:
+        """One cloud generation, six validated lines, existing exact native say/said receipts."""
+        from .auto_talk_batch import Actor as BatchActor, BatchError, AUTO_JSON_SCHEMA, build_prompt, parse_batch, parse_structured_batch
+        world = self.world
+        if world is None or world.player.in_combat:
+            return
+        candidates = sorted((a for a in world.actors if world.present(a) and not a.dead and not a.sleeping
+                             and not a.in_combat and not a.creature and player_hears_npc(world,a,self.config.scene)==WORDS),
+                            key=lambda a:(distance(a.pos,world.player.pos),a.ref))
+        unique = {a.ref: a for a in reversed(candidates)}
+        chosen = list(reversed(list(unique.values())))[:2]
+        if len(chosen)!=2:
+            self._notice("Auto Talk needs two living NPCs in earshot.")
+            return
+        lore_generation = _lore_check.current_generation()
+        if lore_generation is None:
+            self._notice("Auto Talk requires a current game-data index.")
+            return
+        if self.active_scene is not None:
+            self._finish_scene("new-auto-talk")
+        self._scene_seq += 1
+        scene=ActiveScene(self._scene_seq,"auto",1,[a.ref for a in chosen],world.cell.space,last_activity=self._clock())
+        self.active_scene=scene
+        self._last_player_at=self._clock()
+        cast=[BatchActor(world.player.name,"player",world.player.class_name)]
+        recent=[]
+        for a in chosen:
+            evidence=tuple(x for x in (f"Race: {a.race}" if a.race else "", f"Class: {a.class_name}" if a.class_name else "",
+                                     "Factions: "+", ".join(a.factions[:4]) if a.factions else "") if x)
+            services=grounded_idle.authored_service_evidence(a)
+            cast.append(BatchActor(a.name,a.ref,a.class_name,evidence+((" ".join(services),) if services else ())))
+            for item in self.memory.recent(a.ref,6):
+                if isinstance(item,dict) and item.get("text"):recent.append(str(item["text"]))
+        structured = self.config.model == "nvidia/nemotron-3.5-super-vl:free"
+        recent=grounded_idle.recent_unique(recent)
+        system,user=build_prompt("The Elder Scrolls IV: Oblivion",world.cell.name,cast,recent=recent,structured=structured,
+             direction=grounded_idle.auto_direction(world,chosen))
+        if structured:
+            user += grounded_idle.auto_prompt_addendum(world,chosen)
+        world_identity=(world.world_id,world.timeline_id)
+        def submit(retry: int=0, reason: str=""):
+            chunks=[]
+            def on_text(job,piece):
+                chunks.append(piece)
+                return sum(map(len,chunks))<=4000
+            def on_end(job,error):
+                with self._lock:
+                    current=self.world
+                    if job.cancelled or self.active_scene is not scene:return
+                    if (current is None or (current.world_id,current.timeline_id)!=world_identity
+                        or not self._auto_cast_current(current,scene) or _lore_check.current_generation()!=lore_generation):
+                        self._finish_scene("auto-grounding-changed");return
+                    if error:
+                        self._notice(str(error));self._finish_scene("auto-provider-error");return
+                    try:
+                        rows=(parse_structured_batch if structured else parse_batch)("".join(chunks),cast,recent=recent)
+                        for row in rows:
+                            if structured:
+                                owner=current.actor(row["speaker_id"]) if not row["is_player"] else None
+                                if grounded_idle.unsupported(row["text"],grounded_idle.facts(current,[owner] if owner else [])):
+                                    raise BatchError("unsupported factual claim")
+                            if not row["is_player"]:
+                                events=_npc_mind_clean(current,[Spoken(row["speaker_id"],row["speaker"],row["text"])])
+                                if len(events)!=1 or events[0].text!=row["text"]:
+                                    raise BatchError("a line failed exact game-data validation")
+                    except BatchError as exc:
+                        if retry==0:submit(1,str(exc));return
+                        self._notice("Auto Talk rejected: "+str(exc));self._finish_scene("auto-invalid-batch");return
+                    # Publish no partial stream. Native receipts, not generated words, commit memory.
+                    self._set_chatter_suppressed(True)
+                    self._stage_actors(scene.participants,"player")
+                    for row in rows:
+                        actor=current.player if row["is_player"] else current.actor(row["speaker_id"])
+                        self._line_seq+=1;line_id=self._line_seq
+                        ref=actor.ref;listener=scene.participants[0] if row["is_player"] else "player"
+                        self._pending_lines[line_id]={"scene":scene.scene_id,"gen":scene.gen,"speaker":ref,
+                            "name":row["speaker"],"text":row["text"],"listener":listener,"game_days":current.game_days,
+                            "is_player":row["is_player"],"auto_batch":True,"console_prefix":"[Auto] ","loudness":"normal"}
+                        self._emit({"type":"say","line_id":line_id,"scene":scene.scene_id,"gen":scene.gen,
+                            "speaker":ref,"speaker_name":row["speaker"],"listener":listener,"text":row["text"],
+                            "voice_profile":actor.voice_profile})
+                    scene.emitted_lines=6;scene.generation_finished=True
+            job=Job(kind=PLAYER,system=system,user=user+("\nPrevious batch rejected: "+reason+". Return all six fresh lines." if retry else ""),
+                    max_tokens=650,first_token_timeout=self.config.scene.player_first_token_seconds,
+                    total_timeout=self.config.scene.player_total_seconds,on_text=on_text,on_end=on_end,
+                    extra={"response_schema":AUTO_JSON_SCHEMA} if structured else {})
+            scene.job=job
+            if not self.worker.submit(job):self._finish_scene("auto-worker-busy")
+        submit()
+
     def _trigger_speak_to_npcs(self) -> None:
         """O (Speak to NPCs): the player's character says one line TO a nearby person, who answers it.
 
@@ -1815,7 +2271,10 @@ class SceneEngine:
         if self.backend_problem:
             self._notice(self.backend_problem)
             return
-        if self._speak_pending:
+        if self._speak_pending or (self.active_scene is not None and self.active_scene.kind == "auto"):
+            return
+        if self._auto_talk_6 and self._auto_cloud_provider():
+            self._trigger_auto_talk_batch()
             return
         world = self.world
         now = self._clock()
@@ -1918,22 +2377,18 @@ class SceneEngine:
         bark_due = self.config.scene.ambient_barks and self.scheduler.bark_due(now)
         if radiant_due or bark_due:
             busy = set(self.active_scene.participants) if self.active_scene else set()
-            group = self._pick_radiant_group(world, busy, now) if self.config.scene.radiant else []
-            bark_actor = self.scheduler.pick_bark(world, busy, now) if self.config.scene.ambient_barks else None
-            if group and bark_actor:
-                if self._rng.random() < 0.8:
-                    if self._start_radiant(world, now, force=False, group=group):
-                        if bark_due:
-                            self.scheduler.reschedule_bark(now)
-                        return
-                elif self._start_ambient_bark(world, now, forced_actor=bark_actor):
-                    if radiant_due:
-                        self.scheduler.reschedule(now)
+            group = self._pick_radiant_group(world, busy, now) if radiant_due else []
+            bark_actor = self.scheduler.pick_bark(world, busy, now) if bark_due else None
+            if bark_actor is not None and player_hears_npc(world, bark_actor, self.config.scene) is None:
+                log.info("Bark held: player cannot hear %s", bark_actor.name)
+                bark_actor = None
+            # Group preference must not starve a solo NPC. Once six native-delivered groups have completed,
+            # make room for an eligible due bark, then restart the preference counter.
+            if group and (bark_actor is None or self._group_talks_since_bark < 6 or not bark_due):
+                if self._start_radiant(world, now, force=False, group=group):
+                    if bark_due:
+                        self.scheduler.reschedule_bark(now)
                     return
-            elif group and self._start_radiant(world, now, force=False, group=group):
-                if bark_due:
-                    self.scheduler.reschedule_bark(now)
-                return
             elif bark_actor is not None and self._start_ambient_bark(world, now, forced_actor=bark_actor):
                 if radiant_due:
                     self.scheduler.reschedule(now)
@@ -2013,45 +2468,30 @@ class SceneEngine:
         # furniture. If the first speaker is seated/sleeping and everyone is already within radiant_units
         # (e.g., tavern patrons around a seated NPC), talk in place. If distant actors need gathering,
         # redirect the gather anchor to a nearby standing non-combat participant.
-        all_near_first = all(
-            abs(a.pos[2] - anchor.pos[2]) <= 180.0 and distance(a.pos, anchor.pos) <= self.config.scene.radiant_units
-            for a in group[1:]
-        )
-        if anchor.sitting or anchor.sleeping:
-            if all_near_first:
-                movers = []
-            else:
-                co_anchor = next(
-                    (
-                        a for a in group[1:]
-                        if not a.in_combat and not a.sitting and not a.sleeping
-                        and abs(a.pos[2] - anchor.pos[2]) <= 180.0
-                        and distance(a.pos, anchor.pos) <= self.config.scene.radiant_units
-                    ),
-                    None,
-                )
-                if co_anchor is not None:
-                    anchor = co_anchor
-        if anchor.sitting or anchor.sleeping:
-            # Never target a seated/sleeping actor with StartConversation OAIMeet; keep only in-range cast.
-            group = [group[0]] + [
-                a for a in group[1:]
-                if abs(a.pos[2] - anchor.pos[2]) <= 180.0
-                and distance(a.pos, anchor.pos) <= self.config.scene.radiant_units
-            ]
+        # Seated rules (user, 2026-12-15): a seated anchor stays seated and the others walk over to it; anyone seated
+        # within talking range already (a tavern table) stays seated; a seated NPC farther off stands up and comes.
+        # Someone too far who cannot walk over (asleep, fighting, another floor) is left out.
+        stuck = [
+            a for a in group
+            if a.ref != anchor.ref
+            and (a.in_combat or a.sleeping or abs(a.pos[2] - anchor.pos[2]) > 180.0)
+            and distance(a.pos, anchor.pos) > self.config.scene.radiant_units
+        ]
+        if stuck:
+            log.info("Radiant group around %s: left out %s (too far and cannot walk over)", anchor.name,
+                     ", ".join(f"{a.name} ({distance(a.pos, anchor.pos):.0f} units)" for a in stuck))
+            group = [a for a in group if a not in stuck]
             if len(group) < 2:
                 return False
-            movers = []
-        else:
-            movers = [
-                a for a in group
-                if a.ref != anchor.ref
-                and not a.in_combat
-                and not a.sitting
-                and not a.sleeping
-                and abs(a.pos[2] - anchor.pos[2]) <= 180.0
-                and distance(a.pos, anchor.pos) > self.config.scene.radiant_meet_units
-            ]
+        movers = [
+            a for a in group
+            if a.ref != anchor.ref
+            and not a.in_combat
+            and not a.sleeping
+            and abs(a.pos[2] - anchor.pos[2]) <= 180.0
+            and distance(a.pos, anchor.pos) > self.config.scene.radiant_meet_units
+            and not (a.sitting and distance(a.pos, anchor.pos) <= self.config.scene.radiant_units)
+        ]
         self.scheduler.record(group, now)
         self.scheduler.reschedule(now)
         self._scene_seq += 1
@@ -2090,11 +2530,16 @@ class SceneEngine:
                 anchor.name, anchor.ref, ", ".join(f"{m.name} ({distance(m.pos, anchor.pos):.0f} units)" for m in movers),
             )
             console.feed(f"[Radiant] {', '.join(m.name for m in movers)} heading over to {anchor.name}...", "quiet")
+            self._notice(f"{', '.join(m.name for m in movers)} heading over to talk with {anchor.name}")
             return True
         return self._begin_radiant_talk(world, now, group, scene)
 
     def _check_gathering(self, world: World, now: float, scene: ActiveScene) -> None:
         anchor = world.actor(scene.anchor)
+        if anchor and (anchor.package in {"ambush", "fleenotcombat", "accompany"}
+                       or player_hears_npc(world, anchor, self.config.scene) is None):
+            self._finish_scene("anchor-unavailable")
+            return
         if anchor is None or not world.present(anchor):
             self._end_scene("anchor-left")
             return
@@ -2104,33 +2549,31 @@ class SceneEngine:
             actor = world.actor(ref)
             if ref == scene.anchor or actor is None or not world.present(actor) or actor.in_combat:
                 continue
-            if world.cell.interior and actor.room_los is False:
-                self._emit({"type": "stage", "action": "release", "speaker": ref})
-                self._staged_refs.discard(ref)
-                continue
+            # room_los is the PLAYER's sight of this NPC, not the walker's path to the anchor. Dropping walkers the
+            # player could not see cancelled meet-ups (Tavia 15:28:06 2026-12-15: her walk order reached the game 4 s
+            # late, she stood unseen, was released, scene "could-not-meet"). Only the gather deadline ends a walk.
             gap = distance(actor.pos, anchor.pos)
+            origin = scene.walk_origin.setdefault(ref, actor.pos)
+            walked = distance(origin, actor.pos) > 60.0
             last = scene.walk_track.get(ref)
             if last is None or distance(last[0], actor.pos) > 25.0:
                 scene.walk_track[ref] = (actor.pos, now)  # still moving
                 stopped = False
             else:
                 stopped = now - last[1] >= 2.0
-            if actor.room_los is False and gap > self.config.scene.radiant_meet_units:
-                if stopped and now - scene.gather_started >= 5.0:
-                    self._emit({"type": "stage", "action": "release", "speaker": ref})
-                    self._staged_refs.discard(ref)
-                    continue
-                stopped = False
             # Arrived: close, or stopped walking near the anchor. The engine stages its meet-up a few steps apart,
             # so a fixed 150 units missed walkers who had arrived (live 2026-12-01 00:15 "nobody arrived").
             at_deadline = now >= scene.gather_deadline
             if ref in scene.arrived or gap <= self.config.scene.radiant_meet_units or (
-                stopped and gap <= self.config.scene.radiant_units and now - scene.gather_started >= 3.0
+                # "Stopped near" counts only after they really walked: a walk order can reach the game seconds late
+                # (15:28:02 -> 15:28:06 on 2026-12-15), and an NPC who never set off is not standing where they meant to.
+                stopped and walked and gap <= self.config.scene.radiant_units and now - scene.gather_started >= 3.0
             ) or (
                 # A loaded actor can still be walking when the silent meet package's deadline arrives. If it is
                 # already inside the normal speaking radius, keep it in the cast and hold it for the talk instead of
                 # throwing away the whole scene. Actors still beyond that radius are released below.
-                at_deadline and gap <= self.config.scene.radiant_units
+                # Only someone who actually walked toward the anchor (17:41 Batul sat 478 units off, never moved).
+                at_deadline and walked and gap <= self.config.scene.radiant_units
             ):
                 here.append(actor)
                 if ref not in scene.arrived:
@@ -2149,16 +2592,74 @@ class SceneEngine:
             self._end_scene("could-not-meet")
             return
         log.info("Radiant cast gathered around %s: %s", anchor.name, ", ".join(a.name for a in here))
+        self._notice(f"{', '.join(a.name for a in here if a.ref != anchor.ref)} reached {anchor.name}")
         scene.phase = "talk"
         scene.participants = [a.ref for a in here]
         scene.last_activity = now
         self._begin_radiant_talk(world, now, here, scene)
 
+    def _grounded_idle_batch(self, world: World, group: list[Actor], scene: ActiveScene, *, bark: bool=False) -> bool:
+        """Atomic one-call cloud speech for the observed public cast; native wire unchanged."""
+        generation=_lore_check.current_generation()
+        if generation is None:
+            self._finish_scene("idle-grounding-unavailable")
+            return False
+        count=1 if bark else max(3,min(6,self.config.scene.radiant_lines))
+        turns=[group[i % len(group)] for i in range(count)]
+        prior=grounded_idle.recent_unique(item.get("text") for a in group for item in self.memory.recent(a.ref,6) if isinstance(item,dict))[:8]
+        system,user,keys,evidence=grounded_idle.prompt(world,group,turns,bark=bark,recent=prior)
+        chunks=[]
+        def on_text(job,piece):
+            chunks.append(piece)
+            return sum(map(len,chunks))<=5000
+        def on_end(job,error):
+            with self._lock:
+                current=self.world
+                if job.cancelled or self.active_scene is not scene:return
+                if (error or current is None or (current.world_id,current.timeline_id,current.cell.space)!=(world.world_id,world.timeline_id,world.cell.space)
+                    or generation!=_lore_check.current_generation()
+                    or any(current.actor(a.ref) is None or current.actor(a.ref).dead or not current.present(current.actor(a.ref)) for a in group)):
+                    self._finish_scene("idle-grounding-changed")
+                    return
+                try:
+                    texts=grounded_idle.parse("".join(chunks),keys,evidence,recent=prior,avoid_lodging=not bark and grounded_idle.recent_lodging_topic(prior))
+                    for a,line in zip(turns,texts):
+                        if grounded_idle.unsupported(line,grounded_idle.facts(current,[a])):raise ValueError("unsupported speaker-scoped claim")
+                        events=_npc_mind_clean(current,[Spoken(a.ref,a.name,line)])
+                        if len(events)!=1 or events[0].text!=line:raise ValueError("line failed current game-data validator")
+                except (ValueError,TypeError) as exc:
+                    self._notice("Grounded idle scene rejected: "+str(exc))
+                    self._finish_scene("idle-invalid")
+                    return
+                for i,(a,line) in enumerate(zip(turns,texts)):
+                    listener=("player" if self.awareness.sees(a,current.player) else None) if bark else turns[(i+1)%len(turns)].ref
+                    if not bark and listener==a.ref: listener=next(x.ref for x in group if x.ref!=a.ref)
+                    if listener and not bark: scene.hold_targets[a.ref]=listener
+                    self._line_seq+=1;line_id=self._line_seq
+                    self._pending_lines[line_id]={"scene":scene.scene_id,"gen":scene.gen,"speaker":a.ref,"name":a.name,"text":line,"listener":listener,
+                                                "game_days":current.game_days,"console_prefix":"[Bark] " if bark else "[Radiant] "}
+                    self._emit({"type":"say","line_id":line_id,"scene":scene.scene_id,"gen":scene.gen,"speaker":a.ref,"speaker_name":a.name,
+                                "listener":listener,"text":line,"voice_profile":a.voice_profile})
+                scene.emitted_lines=len(texts);scene.generation_finished=True
+        job=Job(kind=RADIANT,system=system,user=user,max_tokens=500 if not bark else 100,
+                first_token_timeout=self.config.scene.player_first_token_seconds,total_timeout=self.config.scene.radiant_total_seconds,
+                on_text=on_text,on_end=on_end,extra={"response_schema":grounded_idle.schema(keys)})
+        scene.job=job
+        if not self.worker.submit(job):
+            self._finish_scene("idle-worker-busy")
+            return False
+        return True
+
     def _begin_radiant_talk(self, world: World, now: float, group: list[Actor], scene: ActiveScene) -> bool:
+        if (any(a.package in {"ambush", "fleenotcombat", "accompany"} for a in group)
+                or all(player_hears_npc(world, a, self.config.scene) is None for a in group)):
+            self._finish_scene("cast-unavailable")
+            return False
         log.info(
             "Starting radiant scene: %s",
             ", ".join(f"{actor.name} [{actor.ref}]" for actor in group),
         )
+        self._notice(f"{' and '.join(a.name for a in group)} are starting to talk")
         # Hold the whole cast in place for the talk, not just the first two: a third NPC used to wander away
         # mid-scene and end it as "separated".
         cast = {a.ref for a in group}
@@ -2173,6 +2674,8 @@ class SceneEngine:
                 scene.hold_targets[member.ref] = group[0].ref
         self._staged_refs = {a.ref for a in group if not a.in_combat}
         scene.last_hold = now
+        if grounded_idle.enabled(self.config) and not (world.player.in_combat or any(a.in_combat for a in group)):
+            return self._grounded_idle_batch(world,group,scene)
 
         canon_map = {a.ref: self.canon.lookup(base_id=a.base, name=a.name) for a in group}
         for actor in group:
@@ -2184,19 +2687,18 @@ class SceneEngine:
             for a in group
         )
         presence_rule = _npc_presence_rule(world, group)  # npc-engine: smart presence radius
-        beat = self.director.pick_radiant_beat(world, group, self.memory.recent_chronicle(limit=3))
-        wk = self.world_knowledge.load()
-        system, user = build_radiant_prompt(
-            base_prefix=load_system_prefix(self.config.prompt_path, wk),
-            world=world,
-            group=group,
-            beat=beat,
-            canon_map=canon_map,
-            bio_map=bio_map,
-            player_noticed=player_noticed,
-            presence_rule=presence_rule,  # npc-engine
-            lines_target=self.config.scene.radiant_lines,
-        )
+        _w_plan, _w_said = None, []
+        direct = None
+        system = user = ""
+        if not (any(a.in_combat for a in group) or world.player.in_combat):
+            direct = _radiant_director(self, world, group, self.config.scene.radiant_lines, scene)
+        else:
+            beat = self.director.pick_radiant_beat(world, group, self.memory.recent_chronicle(limit=3))
+            system, user = build_radiant_prompt(
+                base_prefix=load_system_prefix(self.config.prompt_path, self.world_knowledge.load()),
+                world=world, group=group, beat=beat, canon_map=canon_map, bio_map=bio_map,
+                player_noticed=player_noticed, presence_rule=presence_rule,
+                lines_target=self.config.scene.radiant_lines, place=_group_place(self, world, group))
         speakers_map = {a.ref: a.name for a in group}
         parser = SpeakerParser(
             speakers_map,
@@ -2206,6 +2708,13 @@ class SceneEngine:
             max_speakers=len(group),
             sentence_chars=self.config.scene.sentence_chars,
         )
+        parser.whole_turns = direct is not None
+        def prepare(job, opened):
+            nonlocal _w_plan
+            _w_plan = direct(job, opened)
+            if _w_plan is not None:
+                job.system, job.user = _w_plan.whole()
+
         scene_id, gen = scene.scene_id, scene.gen
         had_line = False
 
@@ -2215,10 +2724,18 @@ class SceneEngine:
                 if isinstance(ev, Spoken):
                     scene.emitted_lines += 1
                     had_line = True
+                    turn = scene.emitted_lines - 1
                     actor_obj = world.actor(ev.speaker) or group[0]
                     other_ref = next((a.ref for a in group if a.ref != ev.speaker), group[0].ref)
                     self._line_seq += 1
                     line_id = self._line_seq
+                    if _w_plan is not None and turn < len(_w_plan.moves):
+                        move = _w_plan.moves[turn]
+                        if move.listener == "player":
+                            other_ref = "player"
+                        else:
+                            other_ref = next((a.ref for a in group if a.ref != ev.speaker
+                                              and a.name == _w_plan.label(move.listener)), other_ref)
                     scene.hold_targets[ev.speaker] = other_ref
                     self._pending_lines[line_id] = {
                         "scene": scene_id,
@@ -2229,6 +2746,7 @@ class SceneEngine:
                         "listener": other_ref,
                         "game_days": world.game_days,
                         "console_prefix": "[Radiant] ",
+                        "world_turn": (_w_plan, _w_said, turn) if _w_plan is not None else None,
                     }
                     self._emit(
                         {
@@ -2244,26 +2762,36 @@ class SceneEngine:
                         }
                     )
 
+        lore_generation = _lore_check.current_generation()
         def on_text(_job: Job, piece: str) -> bool:
             with self._lock:
                 if self.active_scene is None or self.active_scene.scene_id != scene_id:
                     return False
-                emit_events(_npc_mind_clean(parser.feed(piece)))
+                if lore_generation is None or _lore_check.current_generation() != lore_generation:
+                    log.warning("SENTIENT_LORE_DEFERRED: radiant generation no longer attested")
+                    return False
+                emit_events(_npc_mind_clean(world, parser.feed(piece)))
                 return not parser.stopped
 
         def on_end(job: Job, error: str) -> None:
             with self._lock:
-                if not job.cancelled:
-                    emit_events(_npc_mind_clean(parser.finish()))
+                if job.cancelled or self.active_scene is not scene:
+                    return
+                if lore_generation is None or _lore_check.current_generation() != lore_generation:
+                    self._end_scene("lore-generation-unavailable", emit_cancel=False)
+                    return
+                scene.generation_finished = True
+                emit_events(_npc_mind_clean(world, parser.finish()))
                 if error and not had_line:
                     self.scheduler.back_off(self._clock())
                     self._end_scene("radiant-error", emit_cancel=False)
 
         job = Job(
             kind=RADIANT,
+            extra={"prepare": prepare} if direct is not None else {},
             system=system,
             user=user,
-            max_tokens=280,
+            max_tokens=1000,  # 6 turns of 2-4 sentences (user 2026-12-15: longer speeches)
             first_token_timeout=self.config.scene.player_first_token_seconds,
             total_timeout=self.config.scene.radiant_total_seconds,
             on_text=on_text,
@@ -2296,10 +2824,13 @@ class SceneEngine:
             cell_space=world.cell.space,
             last_activity=now,
         )
+        scene.regular_bark = not bool(forced_cue)
         self.active_scene = scene
         # Barks run alongside the actor's current AI behavior, including combat. They only add a voiced line and
         # suppress new random chatter so vanilla speech cannot talk over the generated bark.
         self._set_chatter_suppressed(True)
+        if grounded_idle.enabled(self.config) and not (forced_cue or actor.creature or actor.in_combat or world.player.in_combat):
+            return self._grounded_idle_batch(world,[actor],scene,bark=True)
         canon = self.canon.lookup(base_id=actor.base, name=actor.name)
         wk = self.world_knowledge.load()
         own_world = wk.enabled and wk.mode == "replace"
@@ -2311,9 +2842,17 @@ class SceneEngine:
             _npc_mind.safe(mind.observe_social, actor.ref, actor.name, world.cell.name)
             quest = next((q for q in self.memory.list_custom_quests(status="active") if q.get("giver_ref") == actor.ref), None)
             beat = _npc_mind.safe(mind.social_bark, actor.ref, world.cell.name, actor.disposition, quest)
+        _w_bark = None  # world-engine: the AI DM directs what this NPC remarks on
+        if not forced_cue and not beat and not (actor.in_combat or world.player.in_combat):
+            try:
+                _w_bark = _world_plan_remark(self, world, actor, "near" if awareness_state == SEES else "hidden")
+            except Exception as _w_err:
+                _world.we.log_error("world bark plan", _w_err)
+                self._end_scene("world-engine-error", emit_cancel=False)
+                return False
         cue = forced_cue or (f"Say this directly to the player in your own voice: {beat[1]}" if beat else
-                             self.director.pick_ambient_bark_cue(world, actor, awareness_state))
-        system, user = build_ambient_bark_prompt(
+                             ("" if _w_bark is not None else self.director.pick_ambient_bark_cue(world, actor, awareness_state)))
+        system, user = (_w_bark.system, _w_bark.user) if _w_bark is not None else build_ambient_bark_prompt(
             base_prefix=load_system_prefix(self.config.prompt_path, wk),
             world=world,
             actor=actor,
@@ -2363,17 +2902,21 @@ class SceneEngine:
                         }
                     )
 
+        lore_generation = _lore_check.current_generation()
         def on_text(_job: Job, piece: str) -> bool:
             with self._lock:
                 if self.active_scene is None or self.active_scene.scene_id != scene_id:
                     return False
-                emit_events(_npc_mind_clean(parser.feed(piece)))
+                if not actor.creature and (lore_generation is None or _lore_check.current_generation() != lore_generation):
+                    log.warning("SENTIENT_LORE_DEFERRED: radiant generation no longer attested")
+                    return False
+                emit_events(_npc_mind_clean(world, parser.feed(piece)))
                 return not parser.stopped
 
         def on_end(job: Job, _error: str) -> None:
             with self._lock:
-                if not job.cancelled:
-                    emit_events(_npc_mind_clean(parser.finish()))
+                if not job.cancelled and (actor.creature or (lore_generation is not None and _lore_check.current_generation() == lore_generation)):
+                    emit_events(_npc_mind_clean(world, parser.finish()))
                 self._end_scene("bark-done", emit_cancel=False)
 
         job = Job(
@@ -2402,16 +2945,21 @@ class SceneEngine:
         )
 
     def _bio_text_for(self, actor: Actor, *, own_world: bool = False) -> str:
-        """Use a player's explicit bio first; otherwise use the living profile."""
-        sticky = self.memory.get_bio(actor.ref) or (self.memory.get_bio(actor.base) if actor.base else None)
-        if sticky and str(sticky.get("source") or "") == "user":
-            return str(sticky.get("bio_text") or "")
-        evolving = format_evolving_bio(self._evolving_state_for(actor))
-        if evolving:
-            return evolving
-        if sticky and sticky.get("bio_text"):
-            return str(sticky["bio_text"])
-        return self.notable_bios.lookup(actor.name, own_world=own_world)
+        """Only current live identity and exact attested records; never read stale generated biography."""
+        fields=[f"Race: {actor.race}" if actor.race else "",f"Class/occupation: {actor.class_name}" if actor.class_name else "",
+                "Factions: "+", ".join(actor.factions) if actor.factions else ""]
+        mind=_npc_mind.mind()
+        if mind and actor.base:
+            resolved=_npc_mind.safe(mind.resolve,actor.base,"",{"race":actor.race,"class":actor.class_name,"factions":list(actor.factions)})
+            if resolved and resolved.key:
+                if not actor.race and resolved.race: fields.append("Recorded race: "+resolved.race)
+                if not actor.class_name and resolved.cls: fields.append("Recorded class/occupation: "+resolved.cls)
+                if not actor.factions and resolved.factions: fields.append("Recorded factions: "+", ".join(resolved.factions))
+                if resolved.home: fields.append("Recorded home/reference location: "+resolved.home)
+        sticky=self.memory.get_bio(actor.ref) or self.memory.get_bio(actor.base)
+        if sticky and str(sticky.get("source") or "")=="user" and sticky.get("bio_text"):
+            fields.append("Explicit user-authored roleplay lore (not game records): "+str(sticky["bio_text"]))
+        return "; ".join(f for f in fields if f)
 
     @staticmethod
     def _bio_activity(actor: Actor) -> str:
@@ -2462,7 +3010,8 @@ class SceneEngine:
             return None
         try:
             parsed = json.loads(raw[start : end + 1])
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as _err:
+            _logging.getLogger("oblivion_bridge").warning("[scene.py:2699] failed: parsed = json.loads(raw[start:end + 1]): %r", _err)
             return None
         if not isinstance(parsed, dict):
             return None
@@ -2485,84 +3034,10 @@ class SceneEngine:
         return profile, bio
 
     def _maybe_start_bio_evolution(self, world: World, now: float) -> None:
-        self._last_bio_attempt_at = now
-        candidates: list[tuple[int, float, Actor]] = []
-        for actor in world.actors:
-            if actor.creature or actor.dead or not world.present(actor) or actor.ref in self._bio_inflight:
-                continue
-            state = self._evolving_state_for(actor)
-            dirty = actor.ref in self._bio_dirty
-            # Dirty observations first; then discover a profile for a newly
-            # encountered actor, including modded/runtime-only actors.
-            if not dirty and state is not None:
-                continue
-            priority = 0 if dirty else 1
-            candidates.append((priority, distance(actor.pos, world.player.pos), actor))
-        if not candidates:
-            return
-        candidates.sort(key=lambda item: (item[0], item[1]))
-        actor = candidates[0][2]
-        key = actor.ref
-        entry = self._bio_entry(actor, world)
-        system, user = build_evolving_bio_prompt(entry)
-        chunks: list[str] = []
-        self._bio_inflight.add(key)
+        """No background model biography; factual profiles are resolved on demand."""
+        self._last_bio_attempt_at=now
+        self._bio_dirty.clear()
 
-        def on_text(_job: Job, piece: str) -> bool:
-            chunks.append(piece)
-            return len("".join(chunks)) < 7000
-
-        def on_end(job: Job, error: str) -> None:
-            self._bio_inflight.discard(key)
-            if job.cancelled or error:
-                return
-            parsed = self._parse_evolving_bio("".join(chunks))
-            if parsed is None:
-                log.warning("Local bio model returned no valid profile for %s [%s].", actor.name, actor.ref)
-                return
-            profile, rendered = parsed
-            source = "evolving" if entry.get("canon") else "modded-evolving"
-            self.memory.set_evolving_bio_state(
-                actor.ref,
-                profile,
-                rendered,
-                base_id=actor.base,
-                display_name=actor.name,
-                source=source,
-                game_days=world.game_days,
-            )
-            # Keep the existing sticky-bio API and panel useful for older
-            # clients, but never overwrite an explicit player edit.
-            sticky = self.memory.get_bio(actor.ref)
-            if not sticky or sticky.get("source") != "user":
-                self.memory.set_bio(
-                    actor.ref,
-                    rendered,
-                    base_id=actor.base,
-                    display_name=actor.name,
-                    source=source,
-                )
-            self._bio_dirty.discard(key)
-            log.info("Evolved local NPC bio: %s [%s] (%s)", actor.name, actor.ref, source)
-
-        accepted = self.worker.submit(
-            Job(
-                kind=BACKGROUND,
-                system=system,
-                user=user,
-                max_tokens=800,
-                first_token_timeout=30.0,
-                total_timeout=75.0,
-                on_text=on_text,
-                on_end=on_end,
-                extra={"backend_factory": self._bio_backend_factory, "bio_key": key},
-            )
-        )
-        if not accepted:
-            self._bio_inflight.discard(key)
-
-    # Compatibility name for older diagnostics/tests that referenced the
-    # former batch pre-generation hook.
     def _maybe_start_bio_batch(self, world: World, now: float) -> None:
         self._maybe_start_bio_evolution(world, now)
 
@@ -2593,26 +3068,33 @@ class SceneEngine:
         game_days = float(raw.get("game_days") or (self.world.game_days if self.world else 0.0))
         label = str(raw.get("label") or "").strip()
         if event == "save":
+            self._attest_native_context(raw)
             self.memory.record_checkpoint(cp_id, game_days=game_days, world_id=world_id, label=label)
             _npc_mind_checkpoint("save", cp_id)  # npc-engine
+            _world_call("world bookmark", _world_checkpoint, "save", cp_id)  # world-engine
         elif event == "load":
-            self._reset_runtime_state()
-            self.memory.sync_checkpoint_load(cp_id, game_days=game_days, world_id=world_id, label=label)
-            _npc_mind_checkpoint("load", cp_id)  # npc-engine
+            self._attest_native_context(raw,load=True)
+            self._legacy_checkpoint_reset_pending=not bool(raw.get("session_id"))
+            self._legacy_checkpoint_reset_at=self._clock()
 
     def _on_reset(self, raw: dict[str, Any]) -> None:
         clear_lessons()
         reason = str(raw.get("reason") or "load").strip().lower()
-        game_days = raw.get("game_days")
         self._reset_runtime_state()
-        if reason == "load" and game_days is not None:
-            try:
-                self.memory.cut(float(game_days))
-            except (TypeError, ValueError):
-                pass
+        if reason in ("new_game","load_uncheckpointed"):
+            self._attest_native_context(raw,load=True)
+        elif reason == "load":
+            # Legacy native code sends a duplicate generic post-load reset after the exact co-save event.
+            # Without a co-save, start a clean independent timeline instead of day-cutting the abandoned one.
+            if self._legacy_checkpoint_reset_pending and self._clock()-self._legacy_checkpoint_reset_at<=10.0:
+                self._legacy_checkpoint_reset_pending=False
+            else:
+                self._attest_native_context(raw,load=True)
+        # A v10 post_load notification only clears transient actor/scene state; provenance is already attested.
 
     def _on_session_end(self, raw: dict[str, Any]) -> None:
         reason = str(raw.get("reason") or "unknown").strip().lower()
+        self._auto_talk_6 = False
         self._session_state = "ended"
         self._session_end_reason = reason
         self._session_ended_at = time.time()
@@ -2777,7 +3259,7 @@ class SceneEngine:
                 "version": 2,
                 "backend": self.config.backend,
                 "model": self.config.gemini_model if self.config.backend == "gemini" else self.config.model,
-                "bio_backend": "local",
+                "bio_backend": "game-data-only",
                 "bio_model": self.config.model,
                 "bio_evolution_pending": len(self._bio_dirty),
                 "bio_evolution_inflight": len(self._bio_inflight),

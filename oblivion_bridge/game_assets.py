@@ -10,6 +10,7 @@ Adapted from Morrowind's sentient_core/game_assets.py (Morrowind's copy is untou
 Standard library only.
 """
 from __future__ import annotations
+import logging as _logging
 
 import os
 import struct
@@ -241,7 +242,8 @@ class GameAssets:
                 for bsa in found:
                     try:
                         archives.append(Tes4Bsa(bsa))
-                    except Exception:
+                    except Exception as _err:
+                        _logging.getLogger("oblivion_bridge").warning("[game_assets.py:244] failed: archives.append(Tes4Bsa(bsa)): %r", _err)
                         continue
             self._archives = archives
             return archives
@@ -264,7 +266,8 @@ class GameAssets:
             if loose.is_file():
                 try:
                     return cand, loose.read_bytes()
-                except OSError:
+                except OSError as _err:
+                    _logging.getLogger("oblivion_bridge").warning("[game_assets.py:267] failed: return (cand, loose.read_bytes()): %r", _err)
                     pass
         # Later archives override earlier ones only when the same file is loose; otherwise first hit wins.
         for cand in self.candidates(game_path):

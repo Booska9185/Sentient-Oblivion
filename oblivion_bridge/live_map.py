@@ -18,6 +18,7 @@ panel draws the map in the browser from the data served here. Python standard li
 """
 
 from __future__ import annotations
+import logging as _logging
 
 import base64
 import hashlib
@@ -72,7 +73,7 @@ SKIP_RE = re.compile(r"^(nv|dlc\d*|nvdlc\d*)?fx|fogvolume|lightbeam|lightray|god
 def _skip_base(edid: str) -> bool:
     return bool(edid) and bool(SKIP_RE.search(edid))
 LOCAL_R = 2                         # local map: the player's cell and two cells around it (5 x 5)
-GROUND_DETAIL_SIZE = 512
+GROUND_DETAIL_SIZE = 256
 SEEN_REACH = 9000.0                 # a marker counts as found once the player has been this close (about 2 cells)
 FLAG_COMPRESSED = 0x00040000
 FLAG_DELETED = 0x20
@@ -134,9 +135,12 @@ def find_mo2_instance(game_root: Path) -> Optional[dict[str, Path]]:
     candidates.append(game_root / "ModOrganizer.ini")
     want = _norm(game_root)
     for ini in candidates:
+        if not ini.is_file():
+            continue  # most MO2 instance folders have no ModOrganizer.ini; looking is not a failure
         try:
             text = ini.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        except OSError as _err:
+            _logging.getLogger("oblivion_bridge").warning("[live_map.py:139] failed: text = ini.read_text(encoding='utf-8', errors='replace'): %r", _err)
             continue
         if _norm(_mo2_ini_value(text, "gamePath")) != want:
             continue
@@ -164,10 +168,10 @@ def resolve_load_order(game_root: Path) -> tuple[list[tuple[str, Path]], str]:
         plugins_txt = mo2["profile"] / "plugins.txt"
         source = "MO2 profile " + mo2["profile"].name
         search.append(mo2["overwrite"])
-        try:
-            lines = (mo2["profile"] / "modlist.txt").read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            lines = []
+        # A discovered MO2 profile is authoritative; do not silently fall back to physical Data.
+        if not plugins_txt.is_file():
+            raise FileNotFoundError(f"MO2 active plugins.txt missing: {plugins_txt}")
+        lines = (mo2["profile"] / "modlist.txt").read_text(encoding="utf-8-sig").splitlines()
         for line in lines:  # top of modlist.txt = highest priority
             if line.startswith("+"):
                 search.append(mo2["mods"] / line[1:].strip())
@@ -178,14 +182,17 @@ def resolve_load_order(game_root: Path) -> tuple[list[tuple[str, Path]], str]:
             source = "plugins.txt"
     search.append(data)
     names: list[str] = []
-    if plugins_txt and plugins_txt.is_file():
-        for line in plugins_txt.read_text(encoding="utf-8", errors="replace").splitlines():
+    explicit = bool(plugins_txt and plugins_txt.is_file())
+    if explicit:
+        for line in plugins_txt.read_text(encoding="utf-8-sig").splitlines():
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
             if line.startswith("*"):
                 line = line[1:]
             names.append(line)
+    if explicit and not names:
+        raise ValueError("empty active plugins.txt; refusing to guess an active load order")
     if not names:  # no load order file: masters first, then plugins, by modified time
         found = [p for p in data.glob("*.es[mp]")]
         found.sort(key=lambda p: (p.suffix.lower() != ".esm", p.stat().st_mtime))
@@ -194,14 +201,20 @@ def resolve_load_order(game_root: Path) -> tuple[list[tuple[str, Path]], str]:
     out: list[tuple[str, Path]] = []
     seen: set[str] = set()
     for name in names:
-        if name.lower() in seen:
-            continue
+        if Path(name).name != name or Path(name).suffix.casefold() not in (".esm", ".esp"):
+            raise ValueError(f"invalid plugin filename: {name!r}")
+        if name.casefold() in seen:
+            raise ValueError(f"duplicate active plugin: {name}")
         for folder in search:
             f = folder / name
             if f.is_file():
                 out.append((name, f))
-                seen.add(name.lower())
+                seen.add(name.casefold())
                 break
+        else:
+            raise FileNotFoundError(f"active plugin cannot be resolved: {name}")
+    if not out:
+        raise ValueError("empty resolved plugin manifest")
     return out, source
 
 
@@ -225,7 +238,8 @@ class Plugin:
         try:
             self.mm.close()
             self._fh.close()
-        except Exception:
+        except Exception as _err:
+            _logging.getLogger("oblivion_bridge").warning("[live_map.py:228] failed: self.mm.close(): %r", _err)
             pass
 
     def canon(self, fid: int) -> Optional[int]:
@@ -911,7 +925,8 @@ class _Nif:
             q = m.start()
             try:
                 end = check(q)
-            except (struct.error, IndexError):
+            except (struct.error, IndexError) as _err:
+                _logging.getLogger("oblivion_bridge").warning("[live_map.py:914] failed: end = check(q): %r", _err)
                 continue
             if end:
                 return q, end
@@ -1027,7 +1042,8 @@ class _Nif:
                                 continue
                             path, pos = parsed_source
                             self._texture_paths[i] = path
-                    except (IndexError, struct.error):
+                    except (IndexError, struct.error) as _err:
+                        _logging.getLogger("oblivion_bridge").warning("[live_map.py:1030] failed: payload = self._texture_payload(match.start(), end): %r", _err)
                         continue
                     break
             left, pos = right, end + size
@@ -1133,7 +1149,8 @@ class _Nif:
             return None
         try:
             g = self._parse_geometry(p, p + size if size else len(self.d), typ, False, uv_set)
-        except (struct.error, IndexError):
+        except (struct.error, IndexError) as _err:
+            _logging.getLogger("oblivion_bridge").warning("[live_map.py:1136] failed: g = self._parse_geometry(p, p + size if size else len(self.d), typ, Fa: %r", _err)
             return None
         return (g[0], g[1], getattr(self, "_parsed_uv", None)) if g else None
 
@@ -1370,7 +1387,8 @@ class MeshLibrary:
             for low, f in sorted(found.items(), key=rank):      # later archives win
                 try:
                     arcs.append(Tes4Bsa(f))
-                except Exception:
+                except Exception as _err:
+                    _logging.getLogger("oblivion_bridge").warning("[live_map.py:1373] failed: arcs.append(Tes4Bsa(f)): %r", _err)
                     continue
             self._bsas = arcs[::-1]
         return self._bsas
@@ -1396,7 +1414,8 @@ class MeshLibrary:
             if where == "bsa":
                 st = src.path.stat()
                 return f"B|{st.st_size}|{int(st.st_mtime)}|{src.path.name}"
-        except OSError:
+        except OSError as _err:
+            _logging.getLogger("oblivion_bridge").warning("[live_map.py:1399] failed: if where == 'loose': st = src.stat() return f'L|{st.st_size}|{int(st.s: %r", _err)
             pass
         return ""
 
@@ -1407,7 +1426,8 @@ class MeshLibrary:
                 return src.read_bytes()
             if where == "bsa":
                 return src.read(model)
-        except Exception:
+        except Exception as _err:
+            _logging.getLogger("oblivion_bridge").warning("[live_map.py:1410] failed: if where == 'loose': return src.read_bytes(): %r", _err)
             return None
         return None
 
@@ -1417,7 +1437,8 @@ class MeshLibrary:
             return None
         try:
             return _outline(_Nif(data).triangles())
-        except Exception:
+        except Exception as _err:
+            _logging.getLogger("oblivion_bridge").warning("[live_map.py:1420] failed: return _outline(_Nif(data).triangles()): %r", _err)
             return None
 
     def tree_outline(self, path: str, width: float, height: float) -> Optional[dict[str, Any]]:
@@ -1521,14 +1542,16 @@ class LiveMap:
             for i, (name, path) in enumerate(order):
                 try:
                     p = Plugin(name, path, i, names)
-                except Exception:
+                except Exception as _err:
+                    _logging.getLogger("oblivion_bridge").warning("[live_map.py:1524] failed: p = Plugin(name, path, i, names): %r", _err)
                     continue
                 p.pos = len(idx.plugins)
                 idx.plugins.append(p)
             for p in idx.plugins:
                 try:
                     idx.scan(p)
-                except Exception:
+                except Exception as _err:
+                    _logging.getLogger("oblivion_bridge").warning("[live_map.py:1531] failed: idx.scan(p): %r", _err)
                     continue  # one unreadable plugin must not cost the whole map
             idx.signature = _signature(order)
             idx.build_seconds = round(time.time() - t0, 2)
@@ -1654,7 +1677,8 @@ class LiveMap:
         mid, (sc, dx, dy) = self._map_world(wid)
         try:
             x, y = float(pose["x"]) * sc + dx, float(pose["y"]) * sc + dy
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as _err:
+            _logging.getLogger("oblivion_bridge").warning("[live_map.py:1657] failed: x, y = (float(pose['x']) * sc + dx, float(pose['y']) * sc + dy): %r", _err)
             return
         known = self._seen.setdefault(who, {}).setdefault(f"{mid:08X}", [])
         have = set(known)
@@ -1669,7 +1693,8 @@ class LiveMap:
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(self._seen, separators=(",", ":")), encoding="utf-8")
             os.replace(tmp, path)
-        except OSError:
+        except OSError as _err:
+            _logging.getLogger("oblivion_bridge").warning("[live_map.py:1672] failed: tmp = path.with_suffix('.tmp'): %r", _err)
             pass
 
     def place_name(self, pose: dict[str, Any]) -> Optional[str]:
@@ -1683,7 +1708,8 @@ class LiveMap:
             return None
         try:
             x, y = float(pose["x"]), float(pose["y"])
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError) as _err:
+            _logging.getLogger("oblivion_bridge").warning("[live_map.py:1686] failed: x, y = (float(pose['x']), float(pose['y'])): %r", _err)
             return None
         best, best_d = None, 1e18
         child = self._map_world(wid)[0] != wid  # Freeside, the Strip...: the worldspace name already says where
@@ -1778,7 +1804,8 @@ class LiveMap:
                     for old in cache_file.parent.glob(f"terrain_{wid:08X}_*.bin"):
                         old.unlink(missing_ok=True)
                     cache_file.write_bytes(data)
-                except OSError:
+                except OSError as _err:
+                    _logging.getLogger("oblivion_bridge").warning("[live_map.py:1781] failed: cache_file.parent.mkdir(parents=True, exist_ok=True): %r", _err)
                     pass
             return data
 
@@ -1919,7 +1946,8 @@ class LiveMap:
             return None
         try:
             px, py, pz = float(pose["x"]), float(pose["y"]), float(pose.get("z") or 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as _err:
+            _logging.getLogger("oblivion_bridge").warning("[live_map.py:1922] failed: px, py, pz = (float(pose['x']), float(pose['y']), float(pose.get('z') : %r", _err)
             return None
         if pose.get("interior"):
             cid = self._cell_for(pose)
@@ -2161,7 +2189,8 @@ class LiveMap:
             tmp = f.with_suffix(".tmp")
             tmp.write_text(json.dumps(self._shape_disk, separators=(",", ":")), encoding="utf-8")
             os.replace(tmp, f)
-        except OSError:
+        except OSError as _err:
+            _logging.getLogger("oblivion_bridge").warning("[live_map.py:2164] failed: f.parent.mkdir(parents=True, exist_ok=True): %r", _err)
             pass
 
     def _door_label(self, dest_ref: int) -> str:
@@ -2199,7 +2228,7 @@ def service(game_root: str | Path, cache_dir: str | Path | None = None) -> LiveM
 
 
 def character_key(world_id: Any) -> str:
-    """'Booska' from 'world_Booska_2026_11_24_21_47_48_session_...': found places are kept per character."""
+    """Extract a stable character name from a world/session ID."""
     m = re.match(r"^world_(.+?)_\d{4}_\d{2}_\d{2}_", str(world_id or ""))
     return re.sub(r"[^A-Za-z0-9_-]", "_", m.group(1)) if m else "default"
 
@@ -2219,5 +2248,6 @@ def write_pose(path: Path, pose: Any, actors: Any) -> None:
     try:
         tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, path)
-    except OSError:
+    except OSError as _err:
+        _logging.getLogger("oblivion_bridge").warning("[live_map.py:2222] failed: tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-: %r", _err)
         pass

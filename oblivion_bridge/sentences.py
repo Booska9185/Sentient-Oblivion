@@ -9,16 +9,20 @@ player's name stops the reply; lines from anyone who is not a listed speaker
 are dropped.
 """
 from __future__ import annotations
+import logging as _logging
 
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Iterable, Union
 
 from .actions import parse_micro_tags, validate_action
-from .hearing import MATCH, similar, spoken_words
 
-_LABEL = re.compile(r"^[\s*_#>\-]*([A-Za-z][A-Za-z' \-]{0,48}?)\s*(?:\([^)\n]{0,40}\))?\s*[*_]*\s*:[*_]*[ \t]*")
+# Labels accept real instance IDs as well as Unicode display names. No ASCII-only
+# loophole that can turn a localized/unknown speaker into unlabeled speech.
+_LABEL_BODY = r"(?:[0-9A-Fa-f]{8}|[^\W\d_][\w'’ .\-]{0,95}?)"
+_LABEL = re.compile(r"^[\s*_#>\-]*\[?(" + _LABEL_BODY + r")\]?\s*(?:\([^\n)]{0,40}\))?\s*[*_]*\s*:[*_]*[ \t]*")
 # A sentence ends at . ! ? or an ellipsis followed by whitespace, unless the next word starts in lower case: "my
 # particular... inventory." is one sentence (live 2026-11-30, the pause was split off and voiced as its own line).
 # While streaming, the end is only confirmed once the next word's first letter has arrived; finish() flushes the rest.
@@ -34,7 +38,7 @@ _ASCII = str.maketrans({
     "\xa0": " ",
 })
 _PLAYER_WORDS = {"player", "the player", "you", "me", "stranger"}
-_LABEL_WAIT = 60
+_LABEL_WAIT = 150
 _TAG_WAIT = 240
 
 _BODY_LANGUAGE = re.compile(
@@ -114,12 +118,11 @@ def split_long(text: str, limit: int) -> list[str]:
     return pieces
 
 
-def _label_score(label: str, name: str) -> float:
-    best = similar(" ".join(spoken_words(label)), " ".join(spoken_words(name)))
-    for part in spoken_words(name):
-        if len(part) >= 3:
-            best = max(best, similar(" ".join(spoken_words(label)), part))
-    return best
+def _label_key(label: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", str(label or "")).casefold().replace("’", "'").split())
+
+
+_INLINE_ACTION = re.compile(r"^\s*\**\s*action\s*\**\s*:\s*(.*)$", re.IGNORECASE | re.DOTALL)
 
 
 class SpeakerParser:
@@ -148,6 +151,7 @@ class SpeakerParser:
         self.sentences = 0
         self.used: list[str] = []
         self._buffer = ""
+        self.whole_turns = False
         self._line_start = True
         self._current = ""
         self._action = False
@@ -171,31 +175,49 @@ class SpeakerParser:
         self._buffer = ""
 
     def _resolve(self, label: str) -> None:
-        clean = label.strip(" .-'")
-        if clean.lower() == "action":
+        clean = _label_key(label.strip(" .-'"))
+        if clean == "action":
             self._action = True
             return
-        player = max(
-            [_label_score(clean, self.player_name)]
-            + [1.0 for word in _PLAYER_WORDS if clean.lower() == word]
-        )
-        best_ref, best = "", 0.0
-        for ref, name in self.speakers.items():
-            score = _label_score(clean, name)
-            if score > best:
-                best_ref, best = ref, score
-        if player >= MATCH and player >= best:
+        # Full names and explicit live references are authoritative; a short
+        # name is an alias only when it uniquely resolves in this scene.
+        # A tie is never resolved by iteration order or fuzzy guessing.
+        player_exact = clean in _PLAYER_WORDS or clean == _label_key(self.player_name) or clean == "00000014"
+        exact = [ref for ref, name in self.speakers.items()
+                 if clean in {_label_key(ref), _label_key(name)}]
+        first = [ref for ref, name in self.speakers.items()
+                 if name.strip() and clean == _label_key(name).split()[0]]
+        player_first = bool(self.player_name.strip()) and clean == _label_key(self.player_name).split()[0]
+        matches = exact or first
+        if player_exact or (player_first and not exact):
             self._stop("spoke-as-player")
-        elif best >= MATCH:
-            self._current, self._dropping = best_ref, False
+        elif len(matches) == 1:
+            self._current, self._dropping = matches[0], False
         else:
-            self._dropping = True
+            self._current, self._dropping = "", True
+            _logging.getLogger("oblivion_bridge").warning(
+                "SENTIENT_REJECT_SPEAKER: %s label %r", "ambiguous" if matches else "off-roster", label)
 
     def _start_line(self, final: bool) -> bool:
         self._buffer = self._buffer.lstrip()
         if not self._buffer:
             return False
         if self._buffer.startswith("["):
+            # Bracketed speaker labels [Name]: are not micro tags [TAG:value].
+            close = self._buffer.find("]")
+            colon = self._buffer.find(":")
+            if close >= 0 and (colon < 0 or close < colon):
+                if colon >= 0:
+                    bracketed = _LABEL.match(self._buffer)
+                    if bracketed:
+                        self._buffer = self._buffer[bracketed.end():]
+                        self._line_start = False
+                        self._resolve(bracketed.group(1))
+                        return not self.stopped
+                elif not final and len(self._buffer) < _LABEL_WAIT:
+                    return False
+            elif close < 0 and colon < 0 and not final and len(self._buffer) < _LABEL_WAIT:
+                return False
             # Pure trailing micro-tag line belonging to the last active speaker.
             self._line_start = False
             if not self._current and not self._dropping:
@@ -222,6 +244,17 @@ class SpeakerParser:
             self._dropping = not self._current
         return True
 
+    def _inline_label(self) -> "re.Pattern[str]":
+        pat = getattr(self, "_inline_re", None)
+        if pat is None:
+            # Contracted group turns are labeled. Catch *all* explicit labels,
+            # not only roster names; otherwise "Unknown: ..." is spoken by the
+            # preceding actor when the model compresses several turns inline.
+            pat = re.compile(r"[.!?\u2026][*\"')\]\u201d\u2019]*\s+(\[?" + _LABEL_BODY +
+                             r"\]?\s*(?:\([^)\n]{0,40}\))?\s*[*_]*\s*:)")
+            self._inline_re = pat
+        return pat
+
     def _has_open_tag(self, segment: str) -> bool:
         last_open = segment.rfind("[")
         if last_open < 0:
@@ -245,6 +278,23 @@ class SpeakerParser:
                 self._buffer = "" if newline < 0 else self._buffer[newline + 1 :]
                 self._action, self._line_start = False, True
                 continue
+            if self.whole_turns:
+                # The director budgets labelled turns, not punctuation marks. The model sometimes runs every turn
+                # into one line ("...silver. Boldon: My back's fine... Batul gra-Sharob: So you're..."; 2026-12-15
+                # 16:59 one 36 s line for Batul, nobody else spoke). A cast name + ":" after a sentence end starts
+                # a new turn, exactly like a newline.
+                inline = self._inline_label().search(segment)
+                if inline:
+                    cut = inline.start(1)
+                    self._buffer = self._buffer[:cut].rstrip() + "\n" + self._buffer[cut:]
+                    newline = self._buffer.find("\n")
+                    segment = self._buffer[:newline]
+                if newline < 0 and not final:
+                    break
+                self._emit(segment, events)
+                self._buffer = "" if newline < 0 else self._buffer[newline + 1:]
+                self._line_start = True
+                continue
             if not final and newline < 0 and self._has_open_tag(segment):
                 # Emit any completed sentence cleanly before the opening '[' if present.
                 prefix = segment[: segment.rfind("[")]
@@ -252,6 +302,7 @@ class SpeakerParser:
                 if end:
                     self._emit(prefix[: end.end()], events)
                     self._buffer = self._buffer[end.end() :]
+                    self._line_start = True
                     continue
                 break
             end = _SENTENCE_END.search(segment)
@@ -261,9 +312,11 @@ class SpeakerParser:
                 if after.startswith("[") and not final and newline < 0 and self._has_open_tag(segment):
                     self._emit(segment[: end.end()], events)
                     self._buffer = self._buffer[end.end() :]
+                    self._line_start = True
                     continue
                 self._emit(segment[: end.end()], events)
                 self._buffer = self._buffer[end.end() :]
+                self._line_start = True
                 continue
             if newline >= 0:
                 self._emit(segment, events)
@@ -282,13 +335,17 @@ class SpeakerParser:
         return events
 
     def _take_action(self, segment: str, events: list[Event]) -> None:
-        speaker = self.used[-1] if self.used else self.default_speaker
+        # A malformed/off-roster line cannot hand its action to a prior NPC.
+        speaker = self._current or (self.default_speaker if not self.used else "")
+        if self._dropping or speaker not in self.speakers:
+            return
         start, end = segment.find("{"), segment.rfind("}")
         if not speaker or start < 0 or end <= start:
             return
         try:
             raw = json.loads(segment[start : end + 1])
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as _err:
+            _logging.getLogger("oblivion_bridge").warning("[sentences.py:303] failed: raw = json.loads(segment[start:end + 1]): %r", _err)
             return
         action_type, args, summary = validate_action(raw)
         if action_type != "None":
@@ -330,6 +387,14 @@ class SpeakerParser:
             return
         cleaned_tags, micro_actions, requested, offered = parse_micro_tags(raw)
         speaker = self._current
+        inline_action = _INLINE_ACTION.match(cleaned_tags)
+        if inline_action:
+            # "Action: ..." written after a sentence on the same line: an action, never speech.
+            body = inline_action.group(1).strip()
+            print(f"[ACTION LINE] {self.speakers.get(speaker, speaker)}: model wrote {cleaned_tags.strip()!r} mid-line; not spoken")
+            if body.startswith("{"):
+                self._take_action(body, events)
+            return
         text = clean_sentence(cleaned_tags)
 
         if text and is_narration(text, self.speakers.get(speaker, "")):
@@ -342,7 +407,7 @@ class SpeakerParser:
                     return
                 self.used.append(speaker)
             limit_hit = False
-            for piece in split_long(text, self.sentence_chars):
+            for piece in ([text] if self.whole_turns else split_long(text, self.sentence_chars)):
                 events.append(Spoken(speaker, self.speakers[speaker], piece))
                 self.sentences += 1
                 if self.sentences >= self.max_sentences:
@@ -353,5 +418,6 @@ class SpeakerParser:
                 self._stop("limit")
                 return
         elif micro_actions or requested or offered:
-            action_speaker = self.used[-1] if self.used else speaker
-            self._emit_micro_actions(action_speaker, micro_actions, requested, offered, events)
+            # The resolved current live actor owns the tags, never the
+            # preceding speaker simply because its line had audible words.
+            self._emit_micro_actions(speaker, micro_actions, requested, offered, events)

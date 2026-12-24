@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cctype>
 #include <cstdarg>
 #include <climits>
@@ -30,6 +31,7 @@
 #include "obse/GameAPI.h"
 #include "obse/GameActorValues.h"
 #include "obse/GameData.h"
+#include "obse/GameBSExtraData.h"
 #include "obse/GameExtraData.h"
 #include "obse/GameForms.h"
 #include "obse/GameMenus.h"
@@ -52,6 +54,8 @@ constexpr UInt32 kSlotCount = 8;
 constexpr UInt32 kLocalSlotGlobal = 0x000800;
 constexpr UInt32 kLocalQuest = 0x000801;  // OAIQuest, owner of the OAIReply topic (OblivionAIChat.esp)
 constexpr UInt32 kLocalFollowPack = 0x000802;
+constexpr UInt32 kLocalMeetSeatedPack = 0x000804;
+constexpr UInt32 kLocalHoldPack = 0x000805;   // OAIHold: Wander near current location, radius 0   // OAIMeetSeated: follow a seated scene anchor at 120 units
 constexpr UInt32 kLocalNoteBook = 0x000803;
 constexpr UInt32 kLocalInfoBase = 0x000820;
 constexpr double kRadToDeg = 57.29577951308232;
@@ -148,16 +152,22 @@ ULONGLONG g_snapshotDiagAt = 0;
 std::mutex g_sayMutex;
 std::condition_variable g_sayCv;
 std::deque<SayLine> g_sayQueue;
-std::optional<PreparedVoice> g_readyVoice;
+// Leave slots for the playing line and the next synthesis. Never overwrite queued audio.
+constexpr size_t kVoiceLookahead = 3;
+static_assert(kVoiceLookahead + 2 <= kSlotCount);
+std::deque<PreparedVoice> g_readyVoice;
 std::atomic<UInt32> g_voiceEpoch{0};
 
 std::mutex g_mainTaskMutex;
 std::deque<std::function<void()>> g_mainTasks;
+bool g_snapshotPending = false;  // guarded by g_mainTaskMutex
 
 std::mutex g_stateMutex;
 std::mutex g_displayNameMutex;
 std::unordered_map<UInt32, std::string> g_refDisplayNames;
 std::string g_worldId;
+std::string g_nativeSessionId;  // rotates only when native save/new-game changes lineage
+std::string g_loadedCheckpointId;
 std::string g_lastVanillaDialog;
 std::string g_lastOutdoorWorldspace;
 std::string g_lastOutdoorWorldspaceName;
@@ -326,7 +336,7 @@ void load_config() {
     g_bridgePython = ini_value("Bridge", "PythonExecutable", "python.exe");
     if (g_bridgePython.empty()) g_bridgePython = "python.exe";
     g_enableVoice = ini_value("Voice", "Enabled", "1") != "0";
-    g_micDefaultOn = ini_value("Voice", "MicAutoStart", "1") == "1";
+    g_micDefaultOn = ini_value("Voice", "MicAutoStart", "0") == "1";
     g_hotkeyTalk = read_hotkey("Hotkeys", "Talk", 'K');
     g_hotkeyMic = read_hotkey("Voice", "Hotkey", 'V');
     g_hotkeyListen = read_hotkey("Hotkeys", "Listen", 'L');
@@ -351,6 +361,7 @@ void load_config() {
     {
         std::lock_guard<std::mutex> lk(g_stateMutex);
         if (g_worldId.empty()) g_worldId = "cyrodiil_" + make_hex_id(4);
+        if (g_nativeSessionId.empty()) g_nativeSessionId = "session_" + make_hex_id(12);
     }
     SYSTEMTIME st{};
     GetLocalTime(&st);
@@ -483,19 +494,42 @@ void install_crosshair_name_hook() {
 void tick_voice_main();
 
 void drain_main_tasks() {
+    static ULONGLONG previousEnd = 0;
+    const ULONGLONG entered = GetTickCount64();
+    if (previousEnd && entered - previousEnd >= 1000 && g_bridgeConnected) {
+        DWORD owner = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &owner);
+        log_line("frame: gap outside main tasks " + std::to_string(entered - previousEnd) +
+                 " ms; foreground at resume=" + (owner == GetCurrentProcessId() ? "yes" : "no"));
+    }
     std::deque<std::function<void()>> batch;
     {
         std::lock_guard<std::mutex> lk(g_mainTaskMutex);
         batch.swap(g_mainTasks);
     }
+    const ULONGLONG start = GetTickCount64();
     for (auto& fn : batch) {
+        const ULONGLONG t0 = GetTickCount64();
         try {
             fn();
         } catch (...) {
             log_line("main_task: caught exception");
         }
+        const ULONGLONG took = GetTickCount64() - t0;
+        if (took >= 100) {
+            log_line("main_task: one task held the game's main thread " + std::to_string(took) + " ms");
+        }
     }
+    const ULONGLONG t1 = GetTickCount64();
     tick_voice_main();
+    const ULONGLONG voiceTook = GetTickCount64() - t1;
+    if (voiceTook >= 100) {
+        log_line("main_task: voice tick held the game's main thread " + std::to_string(voiceTook) + " ms");
+    }
+    previousEnd = GetTickCount64();
+    if (previousEnd - start >= 100)
+        log_line("frame: plugin tasks " + std::to_string(batch.size()) + " took " +
+                 std::to_string(previousEnd - start) + " ms");
 }
 
 void enqueue_main(std::function<void()> fn) {
@@ -514,7 +548,70 @@ void enqueue_main_critical(std::function<void()> fn) {
     g_mainTasks.push_back(std::move(fn));
 }
 
+// Game freezes, 2026-12-15: the main thread (snapshots, menu state, voice pipe) wrote to the bridge socket with a
+// blocking send(). The bridge reads on the same thread that runs its scene logic, so whenever it was busy (scene
+// start, AI DM, world engine) the socket buffer filled and Oblivion's main thread sat in send() for seconds; queued
+// stage commands then ran 4 s late (15:28:02 -> 15:28:06). Now the main thread only queues; this writer thread does
+// the blocking I/O. A newer world snapshot replaces an unsent one, so a slow bridge never builds a backlog.
+bool send_bridge_line_blocking(const std::string& json_line);
+void send_voice_command_blocking(const std::string& cmd);
+struct OutLine { bool voice; std::string text; };
+std::mutex g_outMutex;
+std::condition_variable g_outCv;
+std::deque<OutLine> g_outQueue;
+
 bool send_bridge_line(const std::string& json_line) {
+    if (!g_bridgeConnected) return false;
+    {
+        std::lock_guard<std::mutex> lk(g_outMutex);
+        static const char kWorld[] = "{\"type\":\"world\"";
+        if (json_line.compare(0, sizeof(kWorld) - 1, kWorld) == 0) {
+            // Never overwrite a pre-load world ahead of a queued checkpoint/reset/hello.
+            // Coalesce only a trailing world packet, preserving identity and save event ordering.
+            if (!g_outQueue.empty()) {
+                auto& q = g_outQueue.back();
+                if (!q.voice && q.text.compare(0, sizeof(kWorld) - 1, kWorld) == 0) {
+                    q.text = json_line;
+                    return true;
+                }
+            }
+        }
+        g_outQueue.push_back({false, json_line});
+    }
+    g_outCv.notify_one();
+    return true;
+}
+
+void send_voice_command(const std::string& cmd) {
+    {
+        std::lock_guard<std::mutex> lk(g_outMutex);
+        g_outQueue.push_back({true, cmd});
+    }
+    g_outCv.notify_one();
+}
+
+void outbound_writer_worker() {
+    while (g_running) {
+        OutLine item;
+        {
+            std::unique_lock<std::mutex> lk(g_outMutex);
+            g_outCv.wait_for(lk, std::chrono::milliseconds(500), [] { return !g_outQueue.empty(); });
+            if (g_outQueue.empty()) continue;
+            item = std::move(g_outQueue.front());
+            g_outQueue.pop_front();
+        }
+        const ULONGLONG t0 = GetTickCount64();
+        if (item.voice) send_voice_command_blocking(item.text);
+        else send_bridge_line_blocking(item.text);
+        const ULONGLONG took = GetTickCount64() - t0;
+        if (took >= 250) {
+            log_line(std::string(item.voice ? "voice pipe" : "bridge") + ": write waited " + std::to_string(took) +
+                     " ms (the reader was busy; the game kept running)");
+        }
+    }
+}
+
+bool send_bridge_line_blocking(const std::string& json_line) {
     std::lock_guard<std::mutex> lk(g_sockMutex);
     if (g_bridgeSocket == INVALID_SOCKET) return false;
     std::string wire = json_line + "\n";
@@ -534,7 +631,7 @@ bool send_bridge_line(const std::string& json_line) {
     return true;
 }
 
-void send_voice_command(const std::string& cmd) {
+void send_voice_command_blocking(const std::string& cmd) {
     std::lock_guard<std::mutex> lk(g_ttsMutex);
     if (!g_ttsIn) return;
     std::string line = cmd + "\n";
@@ -544,7 +641,9 @@ void send_voice_command(const std::string& cmd) {
 
 void show_notice_main(const std::string& text, float duration = 4.5f) {
     std::string bounded = text.substr(0, 500);
-    QueueUIMessage(bounded.c_str(), 0, 0, duration);
+    // Corner notification, like OBSE's MessageEx. QueueUIMessage (0x0057ACC0) passes (unk2 != 0) + 1 as the
+    // message kind: unk2 = 0 put notices in the NPC subtitle text, where the subtitle guard wiped them a frame later.
+    QueueUIMessage(bounded.c_str(), 0, 1, duration);
 }
 
 std::string g_lastAiSubtitle;   // main thread only
@@ -631,6 +730,98 @@ std::string form_full_name(TESForm* form, const char* fallback = "") {
         if (full && full->name.m_data && full->name.m_data[0]) return full->name.m_data;
     } catch (...) {}
     return fallback;
+}
+
+struct InventoryInfo {
+    const char* group = nullptr;
+    const char* icon = nullptr;
+    UInt32 value = 0;
+};
+InventoryInfo inventory_info(TESForm* f, bool female);
+
+// Everything this NPC owns in the interior they are standing in, including chests, barrels, and crates
+// and whatever is inside them. Faction property counts when their rank meets the rank on the object.
+// A later snapshot that lacks a line the last one had is how the bridge learns something is gone.
+std::string house_goods_json(Actor* act) {
+    if (!act || !act->baseForm || !act->parentCell) return "";
+    if ((act->parentCell->flags0 & TESObjectCELL::kFlags0_Interior) == 0) return "";
+    TESNPC* npc = (act->baseForm->typeID == kFormType_NPC) ? static_cast<TESNPC*>(act->baseForm) : nullptr;
+    auto theirs = [&](ExtraDataList* list) -> bool {
+        if (!list) return false;
+        auto* own = static_cast<ExtraOwnership*>(list->GetByType(kExtraData_Ownership));
+        if (!own || !own->owner) return false;
+        TESForm* owner = own->owner;
+        if (owner == act->baseForm || owner->refID == act->baseForm->refID || owner->refID == act->refID) return true;
+        if (owner->typeID != kFormType_Faction || !npc) return false;
+        SInt8 req = 0;
+        if (auto* xr = static_cast<ExtraRank*>(list->GetByType(kExtraData_Rank))) req = static_cast<SInt8>(xr->rank);
+        const SInt8 have = npc->actorBaseData.GetFactionRank(static_cast<TESFaction*>(owner));
+        return have >= 0 && have >= req;
+    };
+    auto item_name = [&](TESForm* form, SInt32 n) -> std::string {
+        if (!form || n <= 0 || form->refID == 0x0000000F) return "";
+        if (!inventory_info(form, false).group) return "";
+        std::string nm = form_full_name(form, "");
+        if (nm.empty()) return "";
+        if (n > 1) nm += " x" + std::to_string(n);
+        return nm;
+    };
+    std::vector<std::string> lines;
+    auto push = [&](const std::string& line) {
+        if (line.empty()) return;
+        for (const auto& have : lines) if (have == line) return;
+        lines.push_back(line);
+    };
+    try {
+        const bool cellTheirs = theirs(&act->parentCell->extraData);
+        std::unordered_map<std::string, int> sameName;
+        std::unordered_map<TESObjectCELL::ObjectListEntry*, int> seen;
+        for (TESObjectCELL::ObjectListEntry* e = &act->parentCell->objectList; e; e = e->next) {
+            if (!seen.emplace(e, 1).second) break;
+            TESObjectREFR* ref = e->refr;
+            if (!ref || !ref->baseForm || ref->IsActor()) continue;
+            if (ref->flags & (TESObjectREFR::kFlags_Deleted | TESObjectREFR::kFlags_Disabled)) continue;
+            const bool hasOwner = ref->baseExtraList.GetByType(kExtraData_Ownership) != nullptr;
+            if (!(hasOwner ? theirs(&ref->baseExtraList) : cellTheirs)) continue;
+            if (ref->baseForm->typeID == kFormType_Container) {
+                std::string box = form_full_name(ref->baseForm, "");
+                if (box.empty()) box = "Container";
+                const int n = ++sameName[box];
+                if (n > 1) box += " " + std::to_string(n);
+                std::unordered_map<TESForm*, SInt32> counts;
+                TESContainer& cont = static_cast<TESObjectCONT*>(ref->baseForm)->container;
+                for (TESContainer::Entry* ce = &cont.list; ce; ce = ce->next) {
+                    if (ce->data && ce->data->type) counts[ce->data->type] += ce->data->count;
+                }
+                if (ExtraContainerChanges* xc = ExtraContainerChanges::GetForRef(ref)) {
+                    if (xc->data && xc->data->objList) {
+                        for (auto* node = xc->data->objList->Head(); node; node = node->Next()) {
+                            ExtraContainerChanges::EntryData* entry = node->Item();
+                            if (entry && entry->type) counts[entry->type] += entry->countDelta;
+                        }
+                    }
+                }
+                std::string inside;
+                for (const auto& [form, count] : counts) {
+                    const std::string nm = item_name(form, count);
+                    if (nm.empty()) continue;
+                    if (!inside.empty()) inside += ", ";
+                    inside += nm;
+                }
+                push(box + ": " + (inside.empty() ? "empty" : inside));
+            } else {
+                push(item_name(ref->baseForm, 1));
+            }
+        }
+    } catch (...) {}
+    std::ostringstream out;
+    out << "[";
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (i) out << ",";
+        out << "\"" << json_escape(lines[i]) << "\"";
+    }
+    out << "]";
+    return out.str();
 }
 
 double current_game_days() {
@@ -797,12 +988,6 @@ EquippedSummary inspect_equipped(Actor* actor, size_t limit = 10) {
 // Count = base-container count + container-change delta (the engine stores only the delta).
 // Gold is left out (reported as "gold"). The icon path is the item's own inventory icon
 // (relative to textures\menus\icons), so the web panel can show the real item art.
-struct InventoryInfo {
-    const char* group = nullptr;
-    const char* icon = nullptr;
-    UInt32 value = 0;
-};
-
 InventoryInfo inventory_info(TESForm* f, bool female) {
     InventoryInfo info;
     auto icon_of = [](const TESTexture& t) -> const char* { return (t.ddsPath.m_data && t.ddsPath.m_data[0]) ? t.ddsPath.m_data : nullptr; };
@@ -910,7 +1095,7 @@ void build_actor_factions_json(TESForm* baseForm, size_t limit, std::string& out
     bool first = true;
     size_t count = 0;
     try {
-        for (TESActorBaseData::FactionListEntry* node = &npc->actorBaseData.factionList; node && count < limit; node = node->next) {
+        for (TESActorBaseData::FactionListEntry* node = &npc->actorBaseData.factionList; node && (limit == 0 || count < limit); node = node->next) {
             TESActorBaseData::FactionListData* d = node->data;
             if (!d || !d->faction) continue;
             std::string nm = form_full_name(d->faction, "");
@@ -1332,13 +1517,92 @@ bool face_actor_toward_main(TESObjectREFR* speaker, const std::string& target, d
     return true;
 }
 
+std::set<UInt32> g_meetSeatedRefs;   // walkers given a walk package; it comes off when they are released
+std::map<UInt32, UInt32> g_walkPackId;  // walker -> full package form id (one form cannot be shared)
+UInt32 g_followPackPool[4] = {};        // standing anchor: OAIFollow and clones
+UInt32 g_meetPackPool[4] = {};          // seated anchor: OAIMeetSeated and clones
+int g_followPackPoolCount = 0;
+int g_meetPackPoolCount = 0;
+std::set<UInt32> g_holdPackRefs;     // held actors running OAIHold; it comes off when they are released
+// Self-check: where each held actor was put, and the last rule break logged for them (one line per new break).
+std::map<UInt32, std::pair<float, float>> g_holdPos;
+std::map<UInt32, std::string> g_selfCheckLast;
+struct WalkStart { float x, y; ULONGLONG ms; UInt32 target; std::string lastState{}; };
+
+// A Follow package can be active while its movement procedure is not.
+// Read the same procedure as xOBSE GetCurrentPackageProcedure.
+std::string walk_state_main(Actor* actor, TESPackage* pkg) {
+    if (!actor || !actor->process || !pkg) return "no process/package";
+    BaseProcess* process = actor->process;
+    const auto step = process->GetCurrentPackProcedure();
+    const char* name = static_cast<UInt32>(step) < TESPackage::kProcedure_MAX
+        ? TESPackage::StringForProcedureCode(step) : nullptr;
+    std::string state = "step=" + std::string(name ? name : "unknown") +
+        "(" + std::to_string(static_cast<UInt32>(step)) + ") sequence=" + std::to_string(pkg->procedureArrayIndex);
+    TESObjectREFR* target = pkg->target && pkg->target->targetType == TESPackage::kTargetType_Refr
+        ? pkg->target->target.refr : nullptr;
+    if (target) state += " packageTarget=" + hex_form_id(target->refID);
+    if (process->GetProcessLevel() == 0) {
+        auto* high = static_cast<HighProcess*>(process);
+        state += std::string(" follow=") + (!high->follow ? "none" : high->follow == target ? "match" : "other") +
+            " action=" + std::to_string(high->currentAction) + " movement=" + hex_form_id(high->movementFlags);
+        auto* basePath = high->pathing;
+        if (!basePath) state += " path=none";
+        else if (basePath->GetType() == PathLow::kPathType_High) {
+            auto* path = static_cast<PathHigh*>(basePath);
+            state += path->GetPathingFailed() ? " path=failed" : " path=present";
+            state += " reach=" + std::to_string(path->pathPointReachDistance);
+            if (path->avoidanceInfo) state += " avoidance=" + std::to_string(path->avoidanceInfo->status);
+        } else state += " pathType=" + std::to_string(basePath->GetType());
+    }
+    return state;
+}
+std::map<UInt32, WalkStart> g_walkStart;   // self-check: where and when each walker was sent
+
+// SetRestrained does not stop package movement: in oblivion 1.2.0416 every lifeState==5 test (HighProcess vf12,
+// MiddleHighProcess vf8A, 0x629F40, 0x660F10 ...) is dialogue, greeting or combat code, none is pathing. A held
+// actor's own Wander package walked them off mid-scene (Batul 15:28:35, Boldon 15:28:54 on 2026-12-15, pkg=wander).
+// OAIHold replaces whatever package they run (wander, vanilla chat) with standing where they are.
+std::string script_pack_command_main(const char* verb, UInt32 localId) {
+    if (!g_dataHandler || !*g_dataHandler) return std::string();
+    const UInt8 modIdx = (*g_dataHandler)->GetModIndex(kEspName);
+    if (modIdx == 0xFF) {
+        log_line(std::string("scene: ERROR ") + kEspName + " not loaded; cannot " + verb);
+        return std::string();
+    }
+    return std::string(verb) + " " + hex_form_id((static_cast<UInt32>(modIdx) << 24) | localId);
+}
+
 void release_staged_actor_main(UInt32 speaker_ref, TESObjectREFR* refr) {
+    const bool walking = g_meetSeatedRefs.erase(speaker_ref) != 0;
+    const bool holding = g_holdPackRefs.erase(speaker_ref) != 0;
     if (g_consoleInterface && refr) {
         g_consoleInterface->RunScriptLine2("StopLook", refr, true);
         g_consoleInterface->RunScriptLine2("SetRestrained 0", refr, true);
+        if (walking && g_dataHandler && *g_dataHandler) {
+            const UInt8 modIdx = (*g_dataHandler)->GetModIndex(kEspName);
+            const auto packIt = g_walkPackId.find(speaker_ref);
+            const UInt32 packId = packIt != g_walkPackId.end() ? packIt->second : 0;
+            g_walkPackId.erase(speaker_ref);
+            if (modIdx != 0xFF && packId) {
+                const std::string cmd = "RemoveScriptPackage " + hex_form_id(packId);
+                g_consoleInterface->RunScriptLine2(cmd.c_str(), refr, true);
+                g_consoleInterface->RunScriptLine2("EvaluatePackage", refr, true);
+            }
+        }
+    }
+    g_holdPos.erase(speaker_ref);
+    g_selfCheckLast.erase(speaker_ref);
+    g_walkStart.erase(speaker_ref);
+    if (g_consoleInterface && refr && holding) {
+        const std::string cmd = script_pack_command_main("RemoveScriptPackage", kLocalHoldPack);
+        if (!cmd.empty()) {
+            g_consoleInterface->RunScriptLine2(cmd.c_str(), refr, true);
+            g_consoleInterface->RunScriptLine2("EvaluatePackage", refr, true);
+        }
     }
     g_unrestrainedSkipLogged.erase(speaker_ref);
-    if (g_heldRefs.erase(speaker_ref)) {
+    if (g_heldRefs.erase(speaker_ref) || walking || holding) {
         log_line("scene: released " + hex_form_id(speaker_ref));
     }
 }
@@ -1347,16 +1611,85 @@ void release_all_staged_main(const char* reason) {
     g_unrestrainedSkipLogged.clear();
     g_recentSitSleepUntil.clear();
     g_cachedRoomLos.clear();
-    if (g_heldRefs.empty()) return;
-    std::vector<UInt32> refs;
-    refs.reserve(g_heldRefs.size());
-    for (const auto& held : g_heldRefs) refs.push_back(held.first);
+    std::set<UInt32> refs = g_meetSeatedRefs;
+    refs.insert(g_holdPackRefs.begin(), g_holdPackRefs.end());
+    for (const auto& held : g_heldRefs) refs.insert(held.first);
+    if (refs.empty()) return;
     for (UInt32 ref : refs) {
         TESForm* form = LookupFormByID(ref);
         TESObjectREFR* refr = form ? OBLIVION_CAST(form, TESForm, TESObjectREFR) : nullptr;
         release_staged_actor_main(ref, refr);
     }
     log_line(std::string("scene: released all staged actors after ") + (reason ? reason : "cleanup"));
+}
+
+
+// End a running vanilla NPC chat the way the engine does. A chat is a DialoguePackage (type 0x12 at +0x20) with the
+// speaker at +0x5C and partner at +0x60 (DialoguePackage::vf3A 0x626600, ctor 0x625D80). Actor vf5F only sets flags
+// (17:52:45 test: Boldon kept the chat package); a script package added while it runs loses to it
+// (2026-12-15 17:49:45 Boldon held, still walked 123/s to Batul).
+void end_vanilla_chat_main(TESObjectREFR* refr, UInt32 speaker_ref) {
+    Actor* actor = refr ? OBLIVION_CAST(refr, TESObjectREFR, Actor) : nullptr;
+    if (!actor || !actor->process) return;
+    void* proc = actor->process;
+    auto getPkg = reinterpret_cast<void* (__thiscall*)(void*)>((*reinterpret_cast<void***>(proc))[0x184 / 4]);
+    UInt8* pkg = static_cast<UInt8*>(getPkg(proc));
+    if (!pkg || pkg[0x20] != 0x12) return;
+    Actor* a = *reinterpret_cast<Actor**>(pkg + 0x5C);
+    Actor* b = *reinterpret_cast<Actor**>(pkg + 0x60);
+    // Character::vfC3 (slot 0x30C, 0x6116D0) is the engine's own chat teardown, called by HighProcess::vf161
+    // (0x62F4E0) when a chat finishes and by 0x5EAE70 on interrupt: it releases both talkers, restores the package
+    // each had before the chat, and lets EvaluatePackage run again (0x601B80 returns early while type 0x12 is current).
+    UInt8* slot8 = *reinterpret_cast<UInt8**>(static_cast<UInt8*>(proc) + 8);
+    if (slot8 != pkg) {
+        log_line("scene: ERROR " + hex_form_id(speaker_ref) + " chat package is not in process+8; vfC3 would take its other branch, chat not ended");
+        return;
+    }
+    auto endChat = reinterpret_cast<void (__thiscall*)(void*)>((*reinterpret_cast<void***>(actor))[0x30C / 4]);
+    endChat(actor);
+    log_line("scene: ended vanilla chat of " + hex_form_id(speaker_ref) + " (" + (a ? hex_form_id(a->refID) : std::string("none")) +
+             " + " + (b ? hex_form_id(b->refID) : std::string("none")) + ")");
+}
+
+
+// Trace: both package slots and the script-package flag (0x4000 at +0x1C, set by AddScriptPackage 0x5660C0).
+std::string package_slots_main(TESObjectREFR* refr) {
+    Actor* actor = refr ? OBLIVION_CAST(refr, TESObjectREFR, Actor) : nullptr;
+    if (!actor || !actor->process) return "no process";
+    UInt8* proc = reinterpret_cast<UInt8*>(actor->process);
+    const UInt32 level = actor->process->GetProcessLevel();
+    TESPackage* ed = *reinterpret_cast<TESPackage**>(proc + 0x08);
+    std::string out = "sitSleep=" + std::to_string(static_cast<int>(actor->GetSitSleepState())) + " level=" + std::to_string(level) +
+                      " editor=" + (ed ? hex_form_id(ed->refID) : std::string("none"));
+    if (ed) out += " flags=" + hex_form_id(*reinterpret_cast<UInt32*>(reinterpret_cast<UInt8*>(ed) + 0x1C));
+    if (level <= 1) {
+        TESPackage* run = *reinterpret_cast<TESPackage**>(proc + 0xC0);
+        out += " running=" + (run ? hex_form_id(run->refID) : std::string("none"));
+    }
+    return out;
+}
+
+// After AddScriptPackage: verify the package landed in BaseProcess::editorPackage (+0x08). The setter it calls
+// (0x5F1590) already clears MiddleHighProcess::currentPackage (+0xC0) except for types 0x15-0x17, which the engine
+// keeps on purpose; if one of those is running, it wins in GetCurrentPackage (0x64B040), so it is logged, not fought.
+void make_script_package_current_main(TESObjectREFR* refr, UInt32 speaker_ref, UInt32 id, const char* name, bool fullId = false) {
+    Actor* actor = refr ? OBLIVION_CAST(refr, TESObjectREFR, Actor) : nullptr;
+    if (!actor || !actor->process) return;
+    UInt8* proc = reinterpret_cast<UInt8*>(actor->process);
+    const UInt8 modIdx = (g_dataHandler && *g_dataHandler) ? (*g_dataHandler)->GetModIndex(kEspName) : 0xFF;
+    const UInt32 want = fullId ? id : (modIdx != 0xFF ? ((static_cast<UInt32>(modIdx) << 24) | id) : 0);
+    TESPackage* editorPkg = *reinterpret_cast<TESPackage**>(proc + 0x08);
+    if (!editorPkg || editorPkg->refID != want) {
+        log_line("scene: ERROR " + hex_form_id(speaker_ref) + " AddScriptPackage " + name + " did not land: " + package_slots_main(refr));
+        return;
+    }
+    if (actor->process->GetProcessLevel() <= 1) {
+        TESPackage* runPkg = *reinterpret_cast<TESPackage**>(proc + 0xC0);
+        if (runPkg && runPkg != editorPkg) {
+            log_line("scene: ERROR " + hex_form_id(speaker_ref) + " " + name + " landed but engine package " +
+                     hex_form_id(runPkg->refID) + " type " + std::to_string(static_cast<int>(runPkg->type)) + " runs over it");
+        }
+    }
 }
 
 void apply_stage_main(UInt32 speaker_ref, const std::string& action, const std::string& target) {
@@ -1388,11 +1721,7 @@ void apply_stage_main(UInt32 speaker_ref, const std::string& action, const std::
             if (g_heldRefs.find(speaker_ref) != g_heldRefs.end()) {
                 release_staged_actor_main(speaker_ref, refr);
             }
-            if (std::strcmp(skipReason, "seated") == 0 && listener && !listener->IsDisabled() &&
-                !listener->IsDead(false) && same_playable_space_main(refr, listener)) {
-                const std::string cmdLook = "Look " + lookTarget;
-                g_consoleInterface->RunScriptLine2(cmdLook.c_str(), refr, true);
-            }
+            // A seated NPC stays as they sit: no turning or head-tracking; only standing NPCs face the speaker.
             if (g_unrestrainedSkipLogged[speaker_ref] != skipReason) {
                 g_unrestrainedSkipLogged[speaker_ref] = skipReason;
                 log_line("scene: left " + hex_form_id(speaker_ref) + " unrestrained (" + skipReason + ")");
@@ -1410,6 +1739,32 @@ void apply_stage_main(UInt32 speaker_ref, const std::string& action, const std::
             log_line("scene: holding " + hex_form_id(speaker_ref) + " in place, facing " + lookTarget);
         }
         g_consoleInterface->RunScriptLine2("SetRestrained 1", refr, true);
+        if (g_holdPackRefs.find(speaker_ref) == g_holdPackRefs.end()) {
+            if (g_meetSeatedRefs.erase(speaker_ref)) {
+                g_walkStart.erase(speaker_ref);
+                const auto packIt = g_walkPackId.find(speaker_ref);
+                const UInt32 packId = packIt != g_walkPackId.end() ? packIt->second : 0;
+                g_walkPackId.erase(speaker_ref);
+                const std::string off = packId ? std::string("RemoveScriptPackage ") + hex_form_id(packId) : std::string();
+                if (!off.empty()) g_consoleInterface->RunScriptLine2(off.c_str(), refr, true);
+            }
+            end_vanilla_chat_main(refr, speaker_ref);
+            const std::string cmd = script_pack_command_main("AddScriptPackage", kLocalHoldPack);
+            if (!cmd.empty()) {
+                const std::string before = package_slots_main(refr);
+                const bool okAdd = g_consoleInterface->RunScriptLine2(cmd.c_str(), refr, true);
+                const std::string afterAdd = package_slots_main(refr);
+                // No EvaluatePackage here: trace 18:05:51 showed AddScriptPackage set OAIHold (editor=0C000805, flag
+                // 0x4000) and the EvaluatePackage after it swapped Boldon back to his wander 0001DC54 (LowProcess::vf06
+                // 0x649340 treats a package without must-complete as done and re-picks from the AI list).
+                (void)okAdd;
+                log_line("scene: TRACE " + hex_form_id(speaker_ref) + " '" + cmd + "' | before: " + before + " | after add: " + afterAdd);
+                make_script_package_current_main(refr, speaker_ref, kLocalHoldPack, "OAIHold");
+                g_holdPackRefs.insert(speaker_ref);
+                g_holdPos[speaker_ref] = {refr->posX, refr->posY};
+                log_line("scene: " + hex_form_id(speaker_ref) + " standing still (OAIHold replaces their package)");
+            }
+        }
     } else if (action == "gather") {
         // Walk over to the scene's anchor before the AI talk starts. Native StartConversation (0x0050AE10,
         // oblivion-1.2.0416) paths the caller to any loaded actor (no persistence requirement, unlike a package
@@ -1418,9 +1773,12 @@ void apply_stage_main(UInt32 speaker_ref, const std::string& action, const std::
         Actor* walker = OBLIVION_CAST(refr, TESObjectREFR, Actor);
         TESObjectREFR* targetRef = stage_target_main(target);
         Actor* targetActor = targetRef ? OBLIVION_CAST(targetRef, TESObjectREFR, Actor) : nullptr;
-        if (!walker || walker->IsInCombat(false) || walker->horseOrRider != nullptr || walker->GetSitSleepState() != 0 ||
+        if (!walker || walker->IsInCombat(false) || walker->horseOrRider != nullptr ||
+            (walker->GetSitSleepState() >= 8 && walker->GetSitSleepState() <= 10) ||   // asleep; a seated walker stands up and comes
+           
             !targetActor || targetActor->IsDisabled() || targetRef->IsDead(false) ||
-            targetActor->IsInCombat(false) || targetActor->horseOrRider != nullptr || targetActor->GetSitSleepState() != 0 ||
+            targetActor->IsInCombat(false) || targetActor->horseOrRider != nullptr ||
+            (targetActor->GetSitSleepState() >= 8 && targetActor->GetSitSleepState() <= 10) ||
             !same_playable_space_main(refr, targetRef) || std::fabs(refr->posZ - targetRef->posZ) > 180.0f) {
             if (g_unrestrainedSkipLogged[speaker_ref] != "gather-skip") {
                 g_unrestrainedSkipLogged[speaker_ref] = "gather-skip";
@@ -1440,9 +1798,77 @@ void apply_stage_main(UInt32 speaker_ref, const std::string& action, const std::
             }
             return;
         }
-        const std::string cmd = "StartConversation " + target + " OAIMeet";
-        g_consoleInterface->RunScriptLine2(cmd.c_str(), refr, true);
-        log_line("scene: " + hex_form_id(speaker_ref) + " walking over to " + target + " (" + cmd + ")");
+        end_vanilla_chat_main(refr, speaker_ref);
+        // Every walker uses the OAIMeetSeated follow package. StartConversation went through the engine's chat
+        // logic and a walker could head the wrong way (Tavia, 2026-12-15 17:41:21, 18 s west away from Boldon).
+        {
+            // Seated anchor: StartConversation would pull them off the seat, so the walker follows them at 120 units
+            // with OAIMeetSeated (its target pointed at the anchor here) and the anchor stays seated.
+            const UInt8 modIdx = (g_dataHandler && *g_dataHandler) ? (*g_dataHandler)->GetModIndex(kEspName) : 0xFF;
+            // The procedure index lives on the TESPackage form. Two walkers on one form share it, and the
+            // second never gets movement flags (21:57:37 Tavia sequence=7 moved 0 while Batul walked).
+            // A scene is one anchor plus up to four walkers, so the pool is four distinct forms.
+            auto fill_pool = [&](TESForm* src, UInt32* pool, int& count) {
+                if (!src || count > 0) return;
+                pool[count++] = src->refID;
+                while (count < 4) {
+                    TESForm* cloned = src->Clone(true, nullptr);
+                    if (!cloned) break;
+                    AddFormToDataHandler(*g_dataHandler, cloned);
+                    TESPackage* clonedPack = OBLIVION_CAST(cloned, TESForm, TESPackage);
+                    if (!clonedPack || !clonedPack->target) break;
+                    pool[count++] = cloned->refID;
+                }
+            };
+            if (modIdx != 0xFF && g_dataHandler && *g_dataHandler) {
+                TESForm* meet = LookupFormByID((static_cast<UInt32>(modIdx) << 24) | kLocalMeetSeatedPack);
+                TESForm* follow = LookupFormByID((static_cast<UInt32>(modIdx) << 24) | kLocalFollowPack);
+                fill_pool(follow, g_followPackPool, g_followPackPoolCount);
+                fill_pool(meet, g_meetPackPool, g_meetPackPoolCount);
+            }
+            // 22:24:34 Boldon was standing. Tavia got OAIMeetSeated (reach 120, movement 0, 532 units away).
+            // Batul got OAIFollow (reach 180) and walked. MeetSeated is only for a seated anchor.
+            const UInt8 anchorSit = targetActor->GetSitSleepState();
+            const bool anchorSeated = anchorSit >= 3 && anchorSit <= 5;
+            UInt32* pools[2] = { anchorSeated ? g_meetPackPool : g_followPackPool,
+                                 anchorSeated ? g_followPackPool : g_meetPackPool };
+            int counts[2] = { anchorSeated ? g_meetPackPoolCount : g_followPackPoolCount,
+                              anchorSeated ? g_followPackPoolCount : g_meetPackPoolCount };
+            TESPackage* pack = nullptr;
+            for (int p = 0; p < 2 && !pack; ++p) {
+                for (int i = 0; i < counts[p]; ++i) {
+                    bool taken = false;
+                    for (const auto& kv : g_walkPackId) if (kv.second == pools[p][i]) taken = true;
+                    if (taken) continue;
+                    TESForm* form = LookupFormByID(pools[p][i]);
+                    pack = form ? OBLIVION_CAST(form, TESForm, TESPackage) : nullptr;
+                    if (pack && pack->target) break;
+                    pack = nullptr;
+                }
+            }
+            if (!pack) {
+                log_line("scene: no free walk package for " + hex_form_id(speaker_ref) + " -> " + target +
+                         " (4 walkers already out)");
+                return;
+            }
+            // Leave procedureArrayIndex as the package was saved. Forcing 0 drops the package: at 22:14:20
+            // Batul's editor slot took 0C000804 and 78 ms later GetCurrentPackage was her wander 000025EF again.
+            // The saved index (7, TRAVEL) is the state that actually walked at 21:57:37.
+            pack->target->targetType = TESPackage::kTargetType_Refr;
+            pack->target->target.refr = targetRef;
+            const std::string add = "AddScriptPackage " + hex_form_id(pack->refID);
+            const std::string before = package_slots_main(refr) + " " +
+                walk_state_main(walker, walker->GetCurrentPackage());
+            g_consoleInterface->RunScriptLine2(add.c_str(), refr, true);   // no EvaluatePackage: it drops the script package (see hold)
+            log_line("scene: TRACE walker " + hex_form_id(speaker_ref) + " '" + add + "' | before: " + before +
+                     " | after add: " + package_slots_main(refr));
+            make_script_package_current_main(refr, speaker_ref, pack->refID, "walk", true);
+            g_meetSeatedRefs.insert(speaker_ref);
+            g_walkPackId[speaker_ref] = pack->refID;
+            g_walkStart[speaker_ref] = {refr->posX, refr->posY, GetTickCount64(), targetRef->refID};
+            log_line("scene: " + hex_form_id(speaker_ref) + " walking over to " + target + " (" + hex_form_id(pack->refID) + ")");
+            return;
+        }
     }
 }
 
@@ -1536,7 +1962,10 @@ void apply_action_main(const PendingAction& act) {
             UInt32 packId = (static_cast<UInt32>(modIdx) << 24) | kLocalFollowPack;
             std::string verb = (act.action_type == "AIFollow") ? "AddScriptPackage " : "RemoveScriptPackage ";
             exec_on(speaker, verb + hex_form_id(packId));
-            exec_on(speaker, "EvaluatePackage");
+            // EvaluatePackage only after a remove: after an add it re-picks the NPC's own schedule and throws the
+            // script package away (LowProcess::vf06 0x649340; trace 2026-12-15 18:05:51). RemoveScriptPackage
+            // (0x50B6A0) re-picks by itself; the extra call is kept for the stop case only.
+            if (act.action_type == "AIStopFollow") exec_on(speaker, "EvaluatePackage");
         }
     } else if (act.action_type == "CreateNote" && g_dataHandler && *g_dataHandler && !act.title.empty() && !act.text.empty()) {
         UInt8 modIdx = (*g_dataHandler)->GetModIndex(kEspName);
@@ -1599,10 +2028,17 @@ bool trigger_say_to_main(UInt32 speaker_ref, const std::string& listener, UInt32
         // SayTo. Remove this slot's old voice first: with no file the game shows the subtitle silently, as vanilla
         // does for unvoiced lines, instead of replaying an earlier line's audio (2026-11-30: text-only lines were
         // invisible once voices-still-loading skipped SayTo).
-        const bool mp3Gone = DeleteFileA((out_base + ".mp3").c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND;
+        // A clean silent installation may have no generated voice-slot directory at all.
+        // Only successful deletion or a genuinely absent file/path is safe; permission and sharing failures stay closed.
+        constexpr auto absentSlot = [](DWORD error) { return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND; };
+        static_assert(absentSlot(ERROR_FILE_NOT_FOUND) && absentSlot(ERROR_PATH_NOT_FOUND), "fresh silent slot must be accepted");
+        static_assert(!absentSlot(ERROR_ACCESS_DENIED) && !absentSlot(ERROR_SHARING_VIOLATION) && !absentSlot(ERROR_INVALID_NAME) && !absentSlot(ERROR_SUCCESS), "unsafe deletion failures must remain blocked");
+        const bool mp3Deleted = DeleteFileA((out_base + ".mp3").c_str()) != FALSE;
+        const DWORD mp3Error = mp3Deleted ? ERROR_SUCCESS : GetLastError();
+        const bool mp3Gone = mp3Deleted || absentSlot(mp3Error);
         DeleteFileA((out_base + ".lip").c_str());
         if (!mp3Gone) {
-            log_line("voice: text-only line not spoken - could not clear the slot's old audio (err " + std::to_string(GetLastError()) + ")");
+            log_line("voice: text-only line not spoken - could not clear the slot's old audio (err " + std::to_string(mp3Error) + ")");
             return false;
         }
     }
@@ -1694,14 +2130,15 @@ void capture_and_send_snapshot_main() {
                 g_actorVoiceFolders[player->refID] = {pVoiceRace, pIsFem ? "F" : "M"};
             }
         }
-        std::string wid;
+        std::string wid, sid, cp;
         {
             std::lock_guard<std::mutex> lk(g_stateMutex);
-            wid = g_worldId;
+            wid = g_worldId; sid = g_nativeSessionId; cp = g_loadedCheckpointId;
         }
         std::ostringstream hello;
-        hello << "{\"type\":\"hello\",\"plugin_version\":2,\"mic_enabled\":" << (g_voiceChat ? "true" : "false")
-              << ",\"world_id\":\"" << json_escape(wid) << "\",\"player\":{"
+        hello << "{\"type\":\"hello\",\"plugin_version\":2,\"auto_talk_turns\":6,\"mic_enabled\":" << (g_voiceChat ? "true" : "false")
+              << ",\"world_id\":\"" << json_escape(wid) << "\",\"session_id\":\"" << json_escape(sid)
+              << "\",\"loaded_checkpoint_id\":\"" << json_escape(cp) << "\",\"game_days\":" << std::fixed << std::setprecision(4) << safe_num(current_game_days(), 0.0) << ",\"player\":{"
               << "\"ref\":\"" << hex_form_id(player->refID) << "\","
               << "\"name\":\"" << json_escape(form_full_name(player->baseForm, "Traveler")) << "\","
               << "\"race\":\"" << json_escape(pRace) << "\","
@@ -1815,15 +2252,16 @@ void capture_and_send_snapshot_main() {
         crosshairRef = (*g_HUDInfoMenu)->crosshairRef->refID;
     }
 
-    std::string wid;
+    std::string wid, sid, cp;
     {
         std::lock_guard<std::mutex> lk(g_stateMutex);
-        wid = g_worldId;
+        wid = g_worldId; sid = g_nativeSessionId; cp = g_loadedCheckpointId;
     }
 
     std::ostringstream snap;
     snap << std::fixed << std::setprecision(2);
     snap << "{\"type\":\"world\",\"world_id\":\"" << json_escape(wid)
+         << "\",\"session_id\":\"" << json_escape(sid) << "\",\"loaded_checkpoint_id\":\"" << json_escape(cp)
          << "\",\"game_days\":" << std::setprecision(4) << safe_num(current_game_days(), 0.0)
          << ",\"game_hour\":" << std::setprecision(2) << safe_num(current_game_hour(), 12.0)
          << ",\"game_day\":" << current_game_day()
@@ -1944,7 +2382,7 @@ void capture_and_send_snapshot_main() {
             const bool sitting = (sitSleep >= 3 && sitSleep <= 5);
             const bool sleeping = (sitSleep >= 8 && sitSleep <= 10);
             const bool inCombat = act->IsInCombat(false);
-            if (inCombat && g_heldRefs.find(act->refID) != g_heldRefs.end()) {
+            if (inCombat && (g_heldRefs.count(act->refID) || g_meetSeatedRefs.count(act->refID))) {
                 // Combat may begin after staging. Free the actor on this main-thread
                 // snapshot before the scene's next line can keep it restrained.
                 apply_stage_main(act->refID, "release", "");
@@ -1952,6 +2390,70 @@ void capture_and_send_snapshot_main() {
             const bool targetIsPlayer = inCombat && (act->GetCombatTarget() == static_cast<TESForm*>(player));
             TESPackage* pkg = act->GetCurrentPackage();
             const int pkgType = pkg ? static_cast<int>(pkg->type) : -1;
+            if (g_holdPackRefs.count(act->refID)) {
+                // SELF-CHECK: a held actor must run OAIHold and stay where it was put. Any break is logged with the
+                // package that took over, so the cause is in the log before the player notices.
+                const UInt8 modIdx = (g_dataHandler && *g_dataHandler) ? (*g_dataHandler)->GetModIndex(kEspName) : 0xFF;
+                const UInt32 holdId = modIdx != 0xFF ? ((static_cast<UInt32>(modIdx) << 24) | kLocalHoldPack) : 0;
+                std::string problem;
+                if (!pkg || pkg->refID != holdId) {
+                    problem = "running package " + (pkg ? hex_form_id(pkg->refID) : std::string("none")) +
+                              " type " + std::to_string(pkgType) + " instead of OAIHold";
+                }
+                auto hp = g_holdPos.find(act->refID);
+                if (hp != g_holdPos.end()) {
+                    const float dx = act->posX - hp->second.first, dy = act->posY - hp->second.second;
+                    const float moved = std::sqrt(dx * dx + dy * dy);
+                    if (moved > 120.0f) {
+                        problem += (problem.empty() ? "" : "; ") + std::string("moved ") + std::to_string(static_cast<int>(moved)) +
+                                   " units while held (package type " + std::to_string(pkgType) + ")";
+                    }
+                }
+                std::string& last = g_selfCheckLast[act->refID];
+                const std::string key = problem.empty() ? "" : problem.substr(0, problem.find(" units") == std::string::npos ? problem.size() : 12);
+                if (!problem.empty() && last != key) {
+                    log_line("SELF-CHECK FAILED: " + hex_form_id(act->refID) + " " + problem);
+                }
+                last = key;
+            } else if (g_meetSeatedRefs.count(act->refID)) {
+                const auto packIt = g_walkPackId.find(act->refID);
+                const UInt32 meetId = packIt != g_walkPackId.end() ? packIt->second : 0;
+                std::string& last = g_selfCheckLast[act->refID];
+                std::string key = (!pkg || pkg->refID != meetId) ? ("walk:" + std::to_string(pkgType)) : "";
+                auto ws = g_walkStart.find(act->refID);
+                if (key.empty() && ws != g_walkStart.end()) {
+                    // SELF-CHECK: a walker running OAIMeetSeated must be moving. 2026-12-15 18:12:40 Tavia had the
+                    // package and stood still 16 s while Batul, sent at the same moment, walked over.
+                    const ULONGLONG ageMs = GetTickCount64() - ws->second.ms;
+                    const float dx = act->posX - ws->second.x, dy = act->posY - ws->second.y;
+                    const float moved = std::sqrt(dx * dx + dy * dy);
+                    const std::string state = walk_state_main(act, pkg);
+                    if (state != ws->second.lastState) {
+                        ws->second.lastState = state;
+                        log_line("scene: walker " + hex_form_id(act->refID) + " expected=" +
+                                 hex_form_id(ws->second.target) + " moved=" + std::to_string(static_cast<int>(moved)) +
+                                 " " + state);
+                    }
+                    if (ageMs >= 4000 && moved < 50.0f) {
+                        TESForm* tf = LookupFormByID(ws->second.target);
+                        TESObjectREFR* tr = tf ? OBLIVION_CAST(tf, TESForm, TESObjectREFR) : nullptr;
+                        const float tdx = tr ? act->posX - tr->posX : 0.0f, tdy = tr ? act->posY - tr->posY : 0.0f;
+                        key = "still";
+                        if (g_selfCheckLast[act->refID] != key) {
+                            log_line("SELF-CHECK FAILED: walker " + hex_form_id(act->refID) + " has OAIMeetSeated but moved " +
+                                     std::to_string(static_cast<int>(moved)) + " units in " + std::to_string(ageMs / 1000) +
+                                     " s; " + std::to_string(static_cast<int>(std::sqrt(tdx * tdx + tdy * tdy))) +
+                                     " units from target | " + package_slots_main(act));
+                        }
+                    }
+                }
+                if (key.rfind("walk:", 0) == 0 && last != key) {
+                    log_line("SELF-CHECK FAILED: walker " + hex_form_id(act->refID) + " running package " +
+                             (pkg ? hex_form_id(pkg->refID) : std::string("none")) + " type " + std::to_string(pkgType) +
+                             " instead of OAIMeetSeated");
+                }
+                last = key;
+            }
             const bool follower = (pkgType == TESPackage::kPackageType_Follow || pkgType == TESPackage::kPackageType_Escort);
 
             int pDetState = 0;
@@ -1995,7 +2497,7 @@ void capture_and_send_snapshot_main() {
             const bool roomLos = player_has_room_los_main(player, act, allowLosEval, pDetLos);
             const EquippedSummary aEquip = inspect_equipped(act, 8);
             std::string aFacFlat, aFacDetailed;
-            build_actor_factions_json(act->baseForm, 6, aFacFlat, aFacDetailed);
+            build_actor_factions_json(act->baseForm, 0, aFacFlat, aFacDetailed);
 
             if (!firstActor) snap << ",";
             firstActor = false;
@@ -2036,6 +2538,7 @@ void capture_and_send_snapshot_main() {
                  << ",\"health_pct\":" << safe_num(hpPct, 100.0)
                  << ",\"equipment\":" << aEquip.flat_json
                  << ",\"equipment_detailed\":" << aEquip.detailed_json
+                 << ",\"house_goods\":" << [&]() { std::string g = house_goods_json(act); return g.empty() ? std::string("null") : g; }()
                  << ",\"factions\":" << aFacFlat
                  << ",\"factions_detailed\":" << aFacDetailed
                  << ",\"major_skills\":" << majorSkillsJson.str()
@@ -2072,7 +2575,7 @@ void reset_voice_queue() {
         std::lock_guard<std::mutex> lock(g_sayMutex);
         ++g_voiceEpoch;
         g_sayQueue.clear();
-        g_readyVoice.reset();
+        g_readyVoice.clear();
     }
     g_sayCv.notify_all();
 }
@@ -2108,6 +2611,11 @@ void tick_voice_main() {
         if (elapsed < duration + 450 || stillTalking) {
             return;
         }
+        const auto& finished = playing->line;
+        std::ostringstream done;
+        done << "{\"type\":\"playback_finished\",\"line_id\":" << finished.line_id
+             << ",\"scene\":" << finished.scene << ",\"gen\":" << finished.gen << "}";
+        send_bridge_line(done.str());
         playing.reset();
         clear_subtitle_main();
     }
@@ -2115,11 +2623,11 @@ void tick_voice_main() {
     std::optional<PreparedVoice> next;
     {
         std::lock_guard<std::mutex> lock(g_sayMutex);
-        if (!g_readyVoice) return;
-        next = std::move(g_readyVoice);
-        g_readyVoice.reset();
+        if (g_readyVoice.empty()) return;
+        next = std::move(g_readyVoice.front());
+        g_readyVoice.pop_front();
     }
-    // The worker can prepare one line while the game plays this one.
+    // Free one buffer slot as soon as playback takes ownership.
     g_sayCv.notify_one();
     if (next->epoch != g_voiceEpoch.load()) return;
     SayLine& line = next->line;
@@ -2130,7 +2638,7 @@ void tick_voice_main() {
     std::ostringstream ack;
     ack << "{\"type\":\"said\",\"line_id\":" << line.line_id << ",\"scene\":" << line.scene
         << ",\"gen\":" << line.gen << ",\"started\":" << (started ? "true" : "false")
-        << ",\"seconds\":" << next->seconds << "}";
+        << ",\"reports_finish\":true,\"seconds\":" << next->seconds << "}";
     send_bridge_line(ack.str());
     if (started) {
         playing = std::move(next);
@@ -2146,7 +2654,7 @@ void playback_worker() {
         UInt32 epoch;
         {
             std::unique_lock<std::mutex> lock(g_sayMutex);
-            g_sayCv.wait(lock, [] { return !g_running || (!g_readyVoice && !g_sayQueue.empty()); });
+            g_sayCv.wait(lock, [] { return !g_running || (g_readyVoice.size() < kVoiceLookahead && !g_sayQueue.empty()); });
             if (!g_running) break;
             line = std::move(g_sayQueue.front());
             g_sayQueue.pop_front();
@@ -2210,7 +2718,7 @@ void playback_worker() {
 
         std::lock_guard<std::mutex> lock(g_sayMutex);
         if (g_running && epoch == g_voiceEpoch.load()) {
-            g_readyVoice.emplace(PreparedVoice{std::move(line), epoch, slot, seconds, audioOk, std::move(outBase)});
+            g_readyVoice.push_back(PreparedVoice{std::move(line), epoch, slot, seconds, audioOk, std::move(outBase)});
         }
     }
 }
@@ -2391,8 +2899,20 @@ void bridge_client_worker() {
 
 void snapshot_timer_worker() {
     while (g_running) {
-        if (g_bridgeConnected) {
-            enqueue_main(capture_and_send_snapshot_main);
+        if (g_bridgeConnected && g_tasksRegistered.load()) {
+            // Captures read live state at execution time. Queuing every missed capture
+            // during a pause used to rescan the same world dozens of times in one frame.
+            std::lock_guard<std::mutex> lk(g_mainTaskMutex);
+            if (!g_snapshotPending && g_mainTasks.size() < 256) {
+                g_mainTasks.emplace_back([] {
+                    {
+                        std::lock_guard<std::mutex> guard(g_mainTaskMutex);
+                        g_snapshotPending = false;
+                    }
+                    if (g_bridgeConnected) capture_and_send_snapshot_main();
+                });
+                g_snapshotPending = true;
+            }
         }
         Sleep(500);
     }
@@ -2578,8 +3098,8 @@ void input_worker() {
     while (g_running) {
         const bool allowed = hotkey_allowed();
         const bool dTalk = (GetAsyncKeyState(g_hotkeyTalk) & 0x8000) != 0;
-        const bool dMic = (GetAsyncKeyState(g_hotkeyMic) & 0x8000) != 0;
-        const bool dListen = (GetAsyncKeyState(g_hotkeyListen) & 0x8000) != 0;
+        const bool dMic = ((GetAsyncKeyState(g_hotkeyMic) | GetAsyncKeyState(VK_F7)) & 0x8000) != 0;
+        const bool dListen = ((GetAsyncKeyState(g_hotkeyListen) | GetAsyncKeyState(VK_F8)) & 0x8000) != 0;
         const bool dDesc = (GetAsyncKeyState(g_hotkeyDescribe) & 0x8000) != 0;
         const bool dAccept = (GetAsyncKeyState(g_hotkeyAccept) & 0x8000) != 0;
         const bool dDecline = (GetAsyncKeyState(g_hotkeyDecline) & 0x8000) != 0;
@@ -2623,11 +3143,11 @@ void input_worker() {
 void on_cosave_save(void*) {
     if (!g_serialization) return;
     CosavePayload data{};
-    std::string wid, cpid = "cp_" + make_hex_id(6);
+    std::string wid, sid, loadedCp, cpid = "cp_" + make_hex_id(6);
     {
         std::lock_guard<std::mutex> lk(g_stateMutex);
         if (g_worldId.empty()) g_worldId = "cyrodiil_" + make_hex_id(4);
-        wid = g_worldId;
+        wid = g_worldId; sid = g_nativeSessionId; loadedCp = g_loadedCheckpointId;
     }
     strncpy_s(data.world_id, sizeof(data.world_id), wid.c_str(), _TRUNCATE);
     strncpy_s(data.checkpoint_id, sizeof(data.checkpoint_id), cpid.c_str(), _TRUNCATE);
@@ -2635,6 +3155,7 @@ void on_cosave_save(void*) {
 
     std::ostringstream msg;
     msg << "{\"type\":\"checkpoint\",\"event\":\"save\",\"world_id\":\"" << json_escape(wid)
+        << "\",\"session_id\":\"" << json_escape(sid) << "\",\"loaded_checkpoint_id\":\"" << json_escape(loadedCp)
         << "\",\"checkpoint_id\":\"" << json_escape(cpid)
         << "\",\"game_days\":" << std::fixed << std::setprecision(4) << current_game_days() << "}";
     send_bridge_line(msg.str());
@@ -2660,20 +3181,34 @@ void on_cosave_load(void*) {
     }
     if (found && data.checkpoint_id[0]) {
         std::string wid = data.world_id[0] ? std::string(data.world_id) : ("cyrodiil_" + make_hex_id(4));
-        std::string cpid(data.checkpoint_id);
+        std::string cpid(data.checkpoint_id), sid;
         {
             std::lock_guard<std::mutex> lk(g_stateMutex);
             g_worldId = wid;
+            g_nativeSessionId = "session_" + make_hex_id(12); sid = g_nativeSessionId;
+            g_loadedCheckpointId = cpid;
             g_lastVanillaDialog.clear();
         }
+        g_helloSent = false;
         std::ostringstream msg;
         msg << "{\"type\":\"checkpoint\",\"event\":\"load\",\"world_id\":\"" << json_escape(wid)
+            << "\",\"session_id\":\"" << json_escape(sid) << "\",\"loaded_checkpoint_id\":\"" << json_escape(cpid)
             << "\",\"checkpoint_id\":\"" << json_escape(cpid)
             << "\",\"game_days\":" << std::fixed << std::setprecision(4) << current_game_days() << "}";
         send_bridge_line(msg.str());
     } else {
+        // A legacy/unattested save has no proven memory lineage, even if it resembles the previous world.
+        std::string wid, sid;
+        {
+            std::lock_guard<std::mutex> lk(g_stateMutex);
+            g_worldId = "cyrodiil_" + make_hex_id(4); wid = g_worldId;
+            g_nativeSessionId = "session_" + make_hex_id(12); sid = g_nativeSessionId;
+            g_loadedCheckpointId.clear(); g_lastVanillaDialog.clear();
+        }
+        g_helloSent = false;
         std::ostringstream msg;
-        msg << "{\"type\":\"reset\",\"reason\":\"load\",\"game_days\":" << std::fixed << std::setprecision(4) << current_game_days() << "}";
+        msg << "{\"type\":\"reset\",\"reason\":\"load_uncheckpointed\",\"world_id\":\"" << json_escape(wid)
+            << "\",\"session_id\":\"" << json_escape(sid) << "\",\"game_days\":" << std::fixed << std::setprecision(4) << current_game_days() << "}";
         send_bridge_line(msg.str());
     }
 }
@@ -2682,13 +3217,16 @@ void on_cosave_new_game(void*) {
     reset_voice_queue();
     release_all_staged_main("new game");
     clear_display_names();
+    std::string wid, sid;
     {
         std::lock_guard<std::mutex> lk(g_stateMutex);
-        g_worldId = "cyrodiil_" + make_hex_id(4);
-        g_lastVanillaDialog.clear();
+        g_worldId = "cyrodiil_" + make_hex_id(4); wid = g_worldId;
+        g_nativeSessionId = "session_" + make_hex_id(12); sid = g_nativeSessionId;
+        g_loadedCheckpointId.clear(); g_lastVanillaDialog.clear();
     }
+    g_helloSent = false;
     set_chatter_suppressed_main(false);
-    send_bridge_line("{\"type\":\"reset\",\"reason\":\"new_game\"}");
+    send_bridge_line("{\"type\":\"reset\",\"reason\":\"new_game\",\"world_id\":\""+json_escape(wid)+"\",\"session_id\":\""+json_escape(sid)+"\"}");
 }
 
 void on_obse_message(OBSEMessagingInterface::Message* msg) {
@@ -2700,7 +3238,7 @@ void on_obse_message(OBSEMessagingInterface::Message* msg) {
         clear_display_names();
         set_chatter_suppressed_main(false);
         std::ostringstream resetMsg;
-        resetMsg << "{\"type\":\"reset\",\"reason\":\"load\",\"game_days\":" << std::fixed << std::setprecision(4)
+        resetMsg << "{\"type\":\"reset\",\"reason\":\"post_load\",\"game_days\":" << std::fixed << std::setprecision(4)
                  << safe_num(current_game_days(), 0.0) << "}";
         send_bridge_line(resetMsg.str());
     } else if (msg->type == OBSEMessagingInterface::kMessage_ExitGame) {
@@ -2829,6 +3367,7 @@ extern "C" bool OBSEPlugin_Load(const OBSEInterface* obse) {
     std::thread(bridge_client_worker).detach();
     std::thread(playback_worker).detach();
     std::thread(snapshot_timer_worker).detach();
+    std::thread(outbound_writer_worker).detach();
     std::thread(input_worker).detach();
 
     log_line("load: OblivionAIChat v2 native open-mic adapter ready");

@@ -315,6 +315,7 @@ class Actor:
     player_detection: Detection = Detection()
     sees: dict[str, Detection] = field(default_factory=dict)
     room_los: bool | None = None
+    house_goods: tuple[str, ...] | None = None  # None: not in a house cell. (): house cell, nothing owned.
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "Actor":
@@ -322,8 +323,8 @@ class Actor:
         for entry in raw.get("sees") or []:
             if isinstance(entry, dict) and form_id(entry.get("ref")):
                 sees[form_id(entry.get("ref"))] = Detection.from_dict(entry)
-        flat_factions = _str_tuple(raw.get("factions"), limit=8)
-        det_factions = _faction_ranks(raw.get("factions_detailed") or raw.get("factions"), limit=8)
+        flat_factions = _str_tuple(raw.get("factions"), limit=64)
+        det_factions = _faction_ranks(raw.get("factions_detailed") or raw.get("factions"), limit=64)
         flat_equip = _str_tuple(raw.get("equipment"), limit=12)
         det_equip = _gear_items(raw.get("equipment_detailed"), flat_equip, limit=12)
         return cls(
@@ -367,6 +368,7 @@ class Actor:
             player_detection=Detection.from_dict(raw.get("player_detection")),
             sees=sees,
             room_los=(_flag(raw.get("room_los")) if "room_los" in raw and raw.get("room_los") is not None else None),
+            house_goods=(_str_tuple(raw.get("house_goods"), limit=100000, item_chars=400) if isinstance(raw.get("house_goods"), list) else None),
         )
 
     @property

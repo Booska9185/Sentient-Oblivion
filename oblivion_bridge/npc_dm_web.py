@@ -5,6 +5,7 @@ The panel's existing pages are untouched; its request handler hands /dm and /api
 engine's own state (npc_mind_data/state_<game>.sqlite) and can be undone from the page.
 """
 from __future__ import annotations
+import logging as _logging
 
 import json
 from html import escape
@@ -12,6 +13,8 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from . import npc_mind
+
+MAX_POST_BODY_BYTES = 1_048_576
 
 
 def _send(handler: Any, status: int, ctype: str, body: bytes) -> None:
@@ -52,7 +55,17 @@ def handle(handler: Any, method: str) -> bool:
         qs = parse_qs(parts.query)
         body: dict[str, Any] = {}
         if method == "POST":
-            n = int(handler.headers.get("Content-Length", "0") or 0)
+            try:
+                n = int(handler.headers.get("Content-Length", "0") or 0)
+            except ValueError:
+                _json(handler, {"error": "Invalid Content-Length"}, 400)
+                return True
+            if n < 0:
+                _json(handler, {"error": "Invalid Content-Length"}, 400)
+                return True
+            if n > MAX_POST_BODY_BYTES:
+                _json(handler, {"error": "Request body too large"}, 413)
+                return True
             raw = handler.rfile.read(n) if n > 0 else b""
             body = json.loads(raw.decode("utf-8") or "{}") if raw else {}
         name = path[len("/api/npc-dm/"):]
@@ -75,7 +88,8 @@ def handle(handler: Any, method: str) -> bool:
     except Exception as e:  # the page reports it; the panel keeps running
         try:
             _json(handler, {"error": str(e)}, 500)
-        except Exception:
+        except Exception as _err:
+            _logging.getLogger("oblivion_bridge").warning("[npc_dm_web.py:90] failed: _json(handler, {'error': str(e)}, 500): %r", _err)
             pass
     return True
 

@@ -14,6 +14,7 @@ The result is one SQLite file with full-text search (FTS5), rebuilt only when th
 Standard library only. Stamped into each game's Python package by stamp.py.
 """
 from __future__ import annotations
+import logging as _logging
 
 import hashlib
 import json
@@ -29,6 +30,16 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 VERSION = 13
+# Each game's own library version: raising one rebuilds only that game's library.
+#   fallout3, newvegas 1: towns named by map markers.  skyrimse, skyrimle, fallout4 1: relationship records.
+GAME_VERSIONS: dict[str, int] = {"fallout3": 1, "newvegas": 1, "skyrimse": 1, "skyrimle": 1, "fallout4": 1}
+# Games whose towns are named by their map markers: they have no location tree, and their buildings' doors open onto
+# unnamed exterior cells (Goodsprings, Tenpenny Tower), so without markers a saloon or a house became its own "town".
+MARKER_TOWN_GAMES = ("fallout3", "newvegas")
+# relationship ranks (RELA DATA), in the games' own order
+_RANKS = ("lover", "ally", "confidant", "friend", "acquaintance", "rival", "foe", "enemy", "archnemesis")
+# map marker types (REFR TNAM) that are places where people live: City, Settlement, Encampment, Military, Vault
+_LIVED_MARKERS = (1, 2, 3, 8, 14)
 
 # game -> (format, record header size, localized strings, light plugins)
 ENGINES: dict[str, tuple[str, int, bool, bool]] = {
@@ -69,7 +80,7 @@ NAME_TYPES = {
     b"PERK", b"ENCH", b"MGEF", b"CMNY", b"CCRD", b"CHIP", b"CSNO", b"IMOD", b"RCPE", b"WTHR",
 }
 FULL_TYPES = {b"NPC_", b"RACE", b"CLAS", b"FACT", b"BOOK", b"NOTE", b"TERM", b"QUST", b"DIAL", b"CELL", b"WRLD",
-              b"LCTN", b"PACK", b"CREA", b"KYWD"}
+              b"LCTN", b"PACK", b"CREA", b"KYWD", b"RELA", b"ASTP"}
 # player homes and settlements: Skyrim / Fallout 4 tag their locations; the older games say it in the cell's editor id
 HOME_KEYWORDS = {"loctypeplayerhouse": "house", "loctypeworkshopsettlement": "settlement"}
 DEV_CELL = re.compile(r"(?i)\b(test(ing)?|holding (pen|cell)|dummy|debug|dev|unused|qa)\b")
@@ -230,11 +241,17 @@ class Collected:
         self.places: set[tuple[str, str]] = set()           # (town, named place in it)
         self.doors: dict[str, tuple[str, str, int, int]] = {}   # door ref -> (cell, worldspace, grid x, grid y)
         self.grid: dict[tuple[str, int, int], str] = {}     # (worldspace, x, y) -> named exterior cell
+        self.marks: dict[str, tuple[str, int, int, str, int, bool]] = {}  # map marker ref -> (worldspace, x, y, name,
+        #                                                                     type, quest-enabled); an override replaces it
         self.world_cells: dict[str, int] = {}                # worldspace -> exterior cell count
         self.world_parent: dict[str, str] = {}               # worldspace -> parent worldspace
         self.teleports: list[tuple[str, str]] = []           # (cell the door is in, door it leads to)
         self.cells: dict[str, tuple[str, str, str]] = {}     # cell key -> (editor id, name, location key)
         self.homes: dict[str, tuple[str, str]] = {}          # lower name -> (name, "house" | "settlement")
+        self.assoc: dict[str, str] = {}                      # association type (ASTP) -> editor id ("ParentChild")
+        self.relas: dict[str, tuple[str, str, int, str]] = {}  # relationship (RELA) -> (parent NPC, child NPC, rank,
+        #                                                        association type); an override replaces it
+        self.relations: list[tuple[str, str, str, str]] = []  # (NPC, NPC, rank, kind "parent child"), named NPCs only
         self._lines: dict[str, int] = {}
 
     def name(self, text: str, kind: str) -> None:
@@ -291,22 +308,56 @@ class Tes4Plugin:
     def __init__(self, game: str, name: str, path: Path, header: int):
         self.game, self.name, self.path, self.header = game, name, path, header
         self._fh = open(path, "rb")
-        self.mm = mmap.mmap(self._fh.fileno(), 0, access=mmap.ACCESS_READ)
-        typ, size, flags = struct.unpack_from("<4sII", self.mm, 0)
-        if typ != b"TES4":
-            raise ValueError(f"{name}: not a TES4-format plugin")
-        self.flags = flags
-        self.localized = bool(flags & 0x80) and ENGINES[game][2]
-        self.light = ENGINES[game][3] and (bool(flags & 0x200) or name.lower().endswith(".esl"))
-        self.masters = [_cstr(v) for t, v in _subrecords(self.mm[header:header + size]) if t == b"MAST"]
-        self.first = header + size
-        self.owner_keys: list[Optional[str]] = []
+        try:
+            self.mm = mmap.mmap(self._fh.fileno(), 0, access=mmap.ACCESS_READ)
+            typ, size, flags = struct.unpack_from("<4sII", self.mm, 0)
+            if typ != b"TES4" or header + size > len(self.mm):
+                raise ValueError(f"{name}: invalid TES4 plugin header")
+            self.flags = flags
+            self.localized = bool(flags & 0x80) and ENGINES[game][2]
+            self.light = ENGINES[game][3] and (bool(flags & 0x200) or name.lower().endswith(".esl"))
+            self.masters = [_cstr(v) for t, v in _subrecords(self.mm[header:header + size]) if t == b"MAST"]
+            self.first = header + size
+            self.owner_keys: list[Optional[str]] = []
+        except Exception:
+            if hasattr(self, "mm"):
+                self.mm.close()
+            self._fh.close()
+            raise
+
+    def validate_structure(self) -> int:
+        """Reject truncated, non-advancing or malformed Oblivion record/group frames."""
+        count = 0
+        stack = [(self.first, len(self.mm))]
+        while stack:
+            i, end = stack.pop()
+            while i < end:
+                if i + self.header > end:
+                    raise ValueError(f"{self.name}: incomplete frame at {i:#x}")
+                typ, size, flags = struct.unpack_from("<4sII", self.mm, i)
+                if typ == b"GRUP":
+                    if size < self.header or i + size > end:
+                        raise ValueError(f"{self.name}: malformed group at {i:#x}")
+                    stack.append((i + self.header, i + size))
+                    i += size
+                else:
+                    stop = i + self.header + size
+                    if stop > end:
+                        raise ValueError(f"{self.name}: malformed record at {i:#x}")
+                    if flags & 0x00040000:
+                        data = self.mm[i + self.header:stop]
+                        if len(data) < 4 or len(zlib.decompress(data[4:])) != _U32.unpack_from(data, 0)[0]:
+                            raise ValueError(f"{self.name}: malformed compressed record at {i:#x}")
+                    count += 1
+                    i = stop
+        return count
 
     def close(self) -> None:
         try:
             self.mm.close()
             self._fh.close()
-        except Exception:
+        except Exception as _err:
+            _logging.getLogger("oblivion_bridge").warning("[lore_index.py:325] failed: self.mm.close(): %r", _err)
             pass
 
     def key(self, fid: int) -> Optional[str]:
@@ -415,6 +466,16 @@ class Tes4Scanner:
                 edid = _cstr(v)
             elif t == b"FULL" and not full:
                 full = self.text(p, v)
+        if typ == b"ASTP":   # an association type: "ParentChild", "Spouse", "Courting"
+            if key:
+                out.assoc[key] = edid
+            return
+        if typ == b"RELA":   # a relationship (Skyrim, Fallout 4): two NPCs, a rank and an association type
+            data = next((v for t, v in subs if t == b"DATA" and len(v) >= 16), None)
+            if key and data is not None:
+                a, c, rank, _u, _fl, assoc = struct.unpack_from("<IIHBBI", data)
+                out.relas[key] = (p.key(a) or "", p.key(c) or "", rank, (p.key(assoc) or "") if assoc else "")
+            return
         kind = {b"NPC_": "npc", b"CREA": "npc", b"RACE": "race", b"CLAS": "class", b"FACT": "faction",
                 b"CELL": "place", b"WRLD": "place", b"LCTN": "place", b"QUST": "quest", b"BOOK": "book",
                 b"NOTE": "book", b"TERM": "terminal", b"REGN": "place"}.get(typ, "thing")
@@ -595,12 +656,17 @@ class Tes4Scanner:
         """Persistent references: an exterior marker's name is a place; a door says which street a building opens onto."""
         _t, _f, fid, data = self.record(p, off)
         ref = p.key(fid)
-        is_door, pos = False, (0.0, 0.0)
+        is_door, pos, mark, mtype, quest = False, (0.0, 0.0), "", -1, False
         for t, v in _subrecords(data):
             if t == b"FULL" and named:
                 name = self.text(p, v)
                 if name:
                     self.out.name(name, "place")
+                    mark = name
+            elif t == b"TNAM" and named and v:
+                mtype = v[0]   # map marker type
+            elif t == b"XESP":
+                quest = True   # enabled by a quest (a hidden Broken Steel marker named "Holy Light Monastery" sits by Vault 101)
             elif t == b"XTEL" and len(v) >= 4 and ref:
                 dest = p.key(_U32.unpack_from(v, 0)[0])
                 if dest:
@@ -610,6 +676,8 @@ class Tes4Scanner:
                 pos = struct.unpack_from("<ff", v, 0)
         if is_door:
             self.out.doors[ref] = (self._cell, world or "", int(pos[0] // 4096), int(pos[1] // 4096))
+        if mark and world and ref:
+            self.out.marks[ref] = (world, int(pos[0] // 4096), int(pos[1] // 4096), mark, mtype, quest)
 
 
 # ----------------------------------------------------------------------------------------- TES3 (Morrowind)
@@ -749,12 +817,15 @@ CREATE TABLE names(lname TEXT PRIMARY KEY, name TEXT, kind TEXT) WITHOUT ROWID;
 CREATE TABLE keynames(key TEXT PRIMARY KEY, kind TEXT, name TEXT) WITHOUT ROWID;
 CREATE TABLE vocab(word TEXT PRIMARY KEY) WITHOUT ROWID;
 CREATE TABLE homes(lname TEXT PRIMARY KEY, name TEXT, kind TEXT) WITHOUT ROWID;
+CREATE TABLE relations(a TEXT, b TEXT, rank TEXT, kind TEXT);
 CREATE VIRTUAL TABLE docs_fts USING fts5(title, body, content='docs', content_rowid='id', tokenize='porter unicode61');
 """
 
 
-def load_order_signature(order: list[tuple[str, Path]]) -> str:
+def load_order_signature(order: list[tuple[str, Path]], game: str = "") -> str:
     h = hashlib.sha1(f"v{VERSION}".encode())
+    if game in GAME_VERSIONS:
+        h.update(f"/{game}{GAME_VERSIONS[game]}".encode())
     for name, path in order:
         try:
             st = path.stat()
@@ -762,6 +833,88 @@ def load_order_signature(order: list[tuple[str, Path]]) -> str:
         except OSError:
             h.update(f"{name.lower()}|missing\n".encode())
     return h.hexdigest()[:16]
+
+
+def authoritative_path(game_root: Path, game: str = "oblivion") -> Path:
+    """The native game-root library, not a duplicate under SENTIENT_HOME."""
+    return Path(game_root).resolve() / "npc_mind_data" / f"lore_{game}.sqlite"
+
+
+# Only successful attestation grants readers a bounded freshness lease. No
+# resolver, build, or long-held build lock runs on dialogue/playback threads.
+_ATTESTATION_TTL = 3.0
+_attest_lock = threading.Lock()
+_attested: dict[Path, tuple] = {}
+_generation = 0
+
+
+def _db_stamp(path: Path) -> tuple:
+    st = path.stat()
+    return st.st_size, st.st_mtime_ns
+
+
+def revoke_attestation(db_path: Path) -> None:
+    with _attest_lock:
+        _attested.pop(Path(db_path).resolve(), None)
+
+
+def attestation_token(db_path: Path) -> int | None:
+    """Return generation only while the same DB is covered by a fresh lease."""
+    path = Path(db_path).resolve()
+    with _attest_lock:
+        state = _attested.get(path)
+    if state is None or time.monotonic() > state[4]:
+        return None
+    try:
+        same_file = _db_stamp(path) == state[0]
+    except OSError:
+        same_file = False
+    with _attest_lock:
+        latest = _attested.get(path)
+        if latest is None or latest[:4] != state[:4]:
+            return None   # a different generation was published while checking this one
+        if not same_file:
+            _attested.pop(path, None)
+            return None
+        return latest[3] if time.monotonic() <= latest[4] else None
+
+
+def _grant_attestation(game: str, db_path: Path, expected: str, snapshot: tuple, source: str) -> None:
+    global _generation
+    path = Path(db_path).resolve()
+    identity = (_db_stamp(path), expected, (snapshot, source))
+    with _attest_lock:
+        old = _attested.get(path)
+        changed = old is None or old[:3] != identity
+        if changed:
+            _generation += 1
+        token = _generation if changed else old[3]
+        _attested[path] = (*identity, token, time.monotonic() + _ATTESTATION_TTL)
+    if changed:
+        for fn in list(_on_built):
+            try:
+                fn(game, path)
+            except Exception as e:
+                _logging.getLogger("oblivion_bridge").warning("lore reader reload failed: %s", e)
+
+
+def _manifest_snapshot(order: list[tuple[str, Path]]) -> tuple:
+    """Identity of the resolved winning files; precise stat and path, no writes."""
+    if not order:
+        raise ValueError("empty resolved plugin manifest")
+    seen = set()
+    snapshot = []
+    for name, path in order:
+        key = name.casefold()
+        if not key or key in seen:
+            raise ValueError(f"duplicate or empty plugin identity: {name!r}")
+        seen.add(key)
+        winner = Path(path).resolve(strict=True)
+        if not winner.is_file():
+            raise ValueError(f"plugin is not a file: {name} ({winner})")
+        stat = winner.stat()
+        snapshot.append((key, str(winner), stat.st_size, stat.st_mtime_ns))
+    return tuple(snapshot)
 
 
 def _finish(out: Collected, game: str) -> None:
@@ -812,6 +965,25 @@ def _finish(out: Collected, game: str) -> None:
                 return best[0]
         return ""
 
+    by_marker = game in MARKER_TOWN_GAMES
+    mark_grid: dict[tuple[str, int, int], list[tuple[str, int]]] = {}
+    for mworld, mx, my, mname, mkind, mquest in out.marks.values():
+        if not mquest:   # a quest's own marker is not a place on the map
+            mark_grid.setdefault((mworld, mx, my), []).append((mname, mkind))
+
+    def marker_near(world: str, gx: int, gy: int) -> str:
+        """The map marker a place stands by (Fallout 3 / New Vegas): the nearest lived-in one (city, settlement,
+        camp, base, vault) within three cells, else any marker in the same or the next cell."""
+        rings = [[m for dx in range(-r, r + 1) for dy in range(-r, r + 1) if max(abs(dx), abs(dy)) == r
+                  for m in mark_grid.get((world, gx + dx, gy + dy), ())] for r in range(4)]
+        for ring in rings:
+            lived = [name for name, kind in ring if kind in _LIVED_MARKERS]
+            if lived:
+                return lived[0]
+        for ring in rings[:2]:
+            if ring:
+                return ring[0][0]
+        return ""
 
     # where people live: town (from the location tree in Skyrim / Fallout 4, the cell name elsewhere) and world
     def kw(k: str) -> str:
@@ -856,6 +1028,8 @@ def _finish(out: Collected, game: str) -> None:
                     if dworld:
                         small = out.world_cells.get(dworld, 0) < 400   # a city worldspace (Chorrol, Megaton, the Strip)
                         town = shown(dcell) or (shown(dworld) if small else spot(dworld, gx, gy))
+                        if not town and by_marker:
+                            town = marker_near(dworld, gx, gy)
                         return (town, shown(root(dworld)))
                     if dcell and dcell not in seen:
                         seen.add(dcell)
@@ -872,6 +1046,8 @@ def _finish(out: Collected, game: str) -> None:
         town = town_of(loc) or out_town or rec["home"]
         if world and out.world_cells.get(world, 0) >= 400 and town == shown(world):
             town = spot(world, gx, gy)   # out in the open: the nearest named place, not the whole wasteland
+            if not town and by_marker:
+                town = marker_near(world, gx, gy)
         rec["town"] = "" if DEV_CELL.search(town or "") else town
         cand = shown(root(world)) if world else (top_of(loc) or out_world)
         rec["world"] = cand if cand.lower() in big_worlds and not DEV_CELL.search(cand) else ""
@@ -881,6 +1057,10 @@ def _finish(out: Collected, game: str) -> None:
         t = town_of(loc) if loc else outside(ck)[0]
         if t and full and full.lower() in out.names and full.lower() != t.lower():
             out.places.add((t, full))
+    for a, b, rank, assoc in out.relas.values():   # relationships between named people, from every plugin
+        if a in out.npcs and b in out.npcs:
+            kind = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", out.assoc.get(assoc, "")).strip().lower()
+            out.relations.append((a, b, _RANKS[rank] if rank < len(_RANKS) else "", kind))
     if game == "morrowind":   # "Balmora, Lucky Lockup": the town is the part before the comma
         for rec in out.npcs.values():
             if rec.get("home"):
@@ -916,9 +1096,11 @@ def build(game: str, game_root: Path, db_path: Path, resolve_load_order: Callabl
           log: Callable[[str], None] = print) -> dict[str, Any]:
     """Scan the load order into ``db_path``. Returns a summary."""
     t0 = time.time()
+    revoke_attestation(db_path)
     fmt, header, localized, light = ENGINES[game]
     order, source = resolve_load_order(Path(game_root))
-    sig = load_order_signature(order)
+    snapshot = _manifest_snapshot(order)
+    sig = load_order_signature(order, game)
     out = Collected()
     runtime: list[tuple[str, bool]] = [] if fmt != "tes3" else [(n.lower(), False) for n, _ in order]
     if fmt == "tes3":
@@ -926,34 +1108,30 @@ def build(game: str, game_root: Path, db_path: Path, resolve_load_order: Callabl
         for name, path in order:
             try:
                 sc3.scan(name, path)
-            except Exception as e:  # one broken plugin never stops the rest
-                log(f"[NPC ENGINE] lore: skipped {name}: {e}")
+            except Exception as e:
+                raise RuntimeError(f"incomplete lore scan: {name}: {e}") from e
     else:
         lstr = LStrings(read_file) if (localized and read_file) else None
         sc = Tes4Scanner(game, out, lstr)
-        plugins: list[Tes4Plugin] = []
+        # Process each plugin completely or fail (a skipped plugin shifts runtime IDs).
+        seen = set()
         for name, path in order:
+            p = Tes4Plugin(game, name, path, header)
             try:
-                p = Tes4Plugin(game, name, path, header)
-            except Exception as e:
-                log(f"[NPC ENGINE] lore: skipped {name}: {e}")
-                continue
-            p.owner_keys = [m.lower() for m in p.masters] + [p.name.lower()]
-            plugins.append(p)
-            runtime.append((name.lower(), p.light))
-        for p in plugins:
-            try:
+                if game == "oblivion":
+                    missing = [m for m in p.masters if m.casefold() not in seen]
+                    if missing:
+                        raise ValueError(f"{name}: unresolved or out-of-order masters {missing!r}")
+                    p.validate_structure()
+                p.owner_keys = [m.lower() for m in p.masters] + [p.name.lower()]
                 sc.scan(p)
-            except Exception as e:
-                log(f"[NPC ENGINE] lore: stopped early in {p.name}: {e}")
+                runtime.append((name.lower(), p.light))
+                seen.add(name.casefold())
             finally:
                 p.close()
     _finish(out, game)
     tmp = db_path.with_suffix(".building")
-    try:
-        tmp.unlink()
-    except OSError:
-        pass
+    tmp.unlink(missing_ok=True)  # a leftover from a failed build; any other error stops this build and is logged
     db_path.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(str(tmp))
     try:
@@ -977,6 +1155,7 @@ def build(game: str, game_root: Path, db_path: Path, resolve_load_order: Callabl
         con.executemany("INSERT OR REPLACE INTO names VALUES (?,?,?)", ((k, v[0], v[1]) for k, v in out.names.items()))
         con.executemany("INSERT OR REPLACE INTO keynames VALUES (?,?,?)", ((k, v[0], v[1]) for k, v in out.fid_names.items()))
         con.executemany("INSERT OR REPLACE INTO homes VALUES (?,?,?)", ((k, v[0], v[1]) for k, v in out.homes.items()))
+        con.executemany("INSERT INTO relations VALUES (?,?,?,?)", out.relations)
         vocab: set[str] = set()
         for d in out.docs:
             vocab.update(w.lower() for w in WORD_RE.findall(d[2]))
@@ -990,15 +1169,46 @@ def build(game: str, game_root: Path, db_path: Path, resolve_load_order: Callabl
                    "quests": len(out.quest_docs), "npcs": len(out.npcs), "names": len(out.names),
                    "vocab": len(vocab), "seconds": round(time.time() - t0, 1),
                    "mod_plugins": [n for n, _ in order if not is_base_plugin(game, n)],
-                   "runtime_order": runtime}
+                   "runtime_order": runtime, "manifest": snapshot, "scan_complete": True}
         con.executemany("INSERT INTO meta VALUES (?,?)", ((k, json.dumps(v)) for k, v in summary.items()))
         con.commit()
     finally:
         con.close()
-    os.replace(tmp, db_path)
+    # Do not publish if the actual resolver source or winner identity changed during scan.
+    latest, latest_source = resolve_load_order(Path(game_root))
+    if latest_source != source or _manifest_snapshot(latest) != snapshot:
+        raise RuntimeError("resolved plugin manifest changed during lore build; index not published")
+    # Readers (npc_mind keeps a read-only connection per thread) hold the old file open, and Windows refuses to
+    # replace an open file ("[WinError 5] Access is denied", 2026-12-15). SQLite's backup copies the new library into
+    # the existing file under its own write lock, which open readers allow; they reopen when its mtime changes.
+    if db_path.exists():
+        src = sqlite3.connect(str(tmp))
+        dst = sqlite3.connect(str(db_path), timeout=30.0)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        tmp.unlink()
+    else:
+        os.replace(tmp, db_path)
     log(f"[NPC ENGINE] lore library built for {game}: {summary['docs']} passages/lines, {summary['npcs']} NPCs, "
         f"{summary['names']} names from {summary['plugins']} plugins in {summary['seconds']} s")
+    latest, latest_source = resolve_load_order(Path(game_root))
+    if (latest_source != source or _manifest_snapshot(latest) != snapshot
+            or not manifest_attested(db_path, sig, snapshot, source)):
+        revoke_attestation(db_path)
+        raise RuntimeError("published index cannot be attested against current manifest")
+    _grant_attestation(game, db_path, sig, snapshot, source)
     return summary
+
+
+_on_built: list[Callable[[str, Path], None]] = []
+
+
+def on_built(fn: Callable[[str, Path], None]) -> None:
+    """Call fn(game, db_path) after each rebuild in this process (the World Engine reloads its people and places)."""
+    _on_built.append(fn)
 
 
 def current_signature(db_path: Path) -> str:
@@ -1006,11 +1216,43 @@ def current_signature(db_path: Path) -> str:
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         try:
             row = con.execute("SELECT v FROM meta WHERE k='signature'").fetchone()
-            return json.loads(row[0]) if row else ""
+            value = json.loads(row[0]) if row else ""
+            return value if isinstance(value, str) else ""
         finally:
             con.close()
-    except sqlite3.Error:
+    except (sqlite3.Error, ValueError, TypeError):
         return ""
+
+
+def manifest_attested(db_path: Path, expected: str, snapshot: tuple, source: str) -> bool:
+    """Legacy/malformed/stale databases are not current merely because a file exists."""
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            meta = {k: json.loads(v) for k, v in con.execute("SELECT k,v FROM meta WHERE k IN ('signature','manifest','source','scan_complete','plugins','runtime_order')")}
+            return (meta.get("signature") == expected and meta.get("source") == source
+                    and meta.get("scan_complete") is True and meta.get("plugins") == len(snapshot)
+                    and meta.get("manifest") == [list(row) for row in snapshot]
+                    and [row[0] for row in meta.get("runtime_order", ())] == [row[0] for row in snapshot])
+        finally:
+            con.close()
+    except (sqlite3.Error, ValueError, TypeError, IndexError):
+        return False
+
+
+def refresh_attestation(game: str, game_root: Path, db_path: Path, resolve_load_order: Callable) -> bool:
+    """Read-only check for a background freshness lease; never calls build/ensure."""
+    try:
+        order, source = resolve_load_order(Path(game_root))
+        snapshot = _manifest_snapshot(order)
+        expected = load_order_signature(order, game)
+        if manifest_attested(db_path, expected, snapshot, source):
+            _grant_attestation(game, db_path, expected, snapshot, source)
+            return True
+    except Exception as exc:
+        _logging.getLogger("oblivion_bridge").warning("read-only lore reattestation failed: %s", exc)
+    revoke_attestation(db_path)
+    return False
 
 
 _build_lock = threading.Lock()
@@ -1021,15 +1263,25 @@ def ensure(game: str, game_root: Path, db_path: Path, resolve_load_order: Callab
     """Build the library if the load order changed since it was last built. True when it is current."""
     with _build_lock:
         try:
-            order, _src = resolve_load_order(Path(game_root))
+            order, source = resolve_load_order(Path(game_root))
+            snapshot = _manifest_snapshot(order)
+            expected = load_order_signature(order, game)
         except Exception as e:
-            log(f"[NPC ENGINE] lore: load order unreadable: {e}")
-            return db_path.is_file()
-        if db_path.is_file() and current_signature(db_path) == load_order_signature(order):
+            revoke_attestation(db_path)
+            log(f"[NPC ENGINE] lore: load order unreadable: {e}; existing index is not attested")
+            return False
+        if db_path.is_file() and manifest_attested(db_path, expected, snapshot, source):
+            _grant_attestation(game, db_path, expected, snapshot, source)
             return True
+        revoke_attestation(db_path)
         try:
             build(game, game_root, db_path, resolve_load_order, read_file, log)
+            latest, latest_source = resolve_load_order(Path(game_root))
+            if (latest_source != source or _manifest_snapshot(latest) != snapshot
+                    or not manifest_attested(db_path, expected, snapshot, source)):
+                raise RuntimeError("built index does not match the requested resolved manifest")
             return True
         except Exception as e:
-            log(f"[NPC ENGINE] lore: build failed: {e}")
-            return db_path.is_file()
+            revoke_attestation(db_path)
+            log(f"[NPC ENGINE] lore: build failed: {e}; existing index is not attested")
+            return False

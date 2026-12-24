@@ -9,6 +9,7 @@ Provides 6 Morrowind-parity management tabs:
 6. Diagnostics — Log tails (`bridge.log`, `OblivionAIChat.log`, `voice-service.log`), error summary & DB stats
 """
 from __future__ import annotations
+import logging as _logging
 
 import configparser
 import json
@@ -54,7 +55,8 @@ def _read_tail(path: Path, max_chars: int = 4500) -> str:
         return ""
     try:
         return path.read_text(encoding="utf-8", errors="replace")[-max_chars:]
-    except OSError:
+    except OSError as _err:
+        _logging.getLogger("oblivion_bridge").warning("[web_panel.py:57] failed: return path.read_text(encoding='utf-8', errors='replace')[-max_chars:]: %r", _err)
         return ""
 
 
@@ -973,7 +975,7 @@ function obHeroSheet(p) {
   const bar = (lbl, cur, base, cls) => `<div class="ob-vital"><span>${lbl}</span><div class="bar-wrap"><div class="bar-fill ${cls}" style="width:${has ? pct(Number(cur) || 0, Number(base) || 0) : 0}%"></div></div><b>${obNum(cur)} / ${obNum(base)}</b></div>`;
   return `<h3>The Hero at a Glance</h3><div class="ob-class">${obImg(art[0], art[1], p.class_name || '')}</div>
     <div class="ob-hero-name">${esc(p.name || 'The Traveler')}</div>
-    <div class="ob-hero-line">${has ? `Level ${esc(p.level || 1)} ${esc(p.race || '')} ${esc(p.class_name || '')}` : 'Load a save to read your hero'}</div>
+    <div class="ob-hero-line">${has ? `Level ${esc(obNum(p.level))} ${esc(p.race || '')} ${esc(p.class_name || '')}` : 'Load a save to read your hero'}</div>
     ${bar('Health', p.hp, p.base_hp, '')}${bar('Magicka', p.mp, p.base_mp, 'mp')}${bar('Fatigue', p.fp, p.base_fp, 'fp')}
     <div class="ob-coins"><div><b>${obNum(p.gold)}</b><span>Gold</span></div><div><b>${obNum(p.bounty)}</b><span>Bounty</span></div><div><b>${obNum(p.fame)}/${obNum(p.infamy)}</b><span>Fame / Infamy</span></div></div>`;
 }
@@ -981,7 +983,7 @@ function obClassPlate(p) {
   const art = obClassArt(p.class_name);
   return `<h3>${esc(p.class_name || 'Class')}</h3><div class="ob-class tall">${obImg(art[0], art[1], p.class_name || '')}</div>
     <div class="ob-hero-name">${esc(p.name || 'The Traveler')}</div>
-    <div class="ob-hero-line">${p.race ? `Level ${esc(p.level || 1)} · ${esc(p.race)}${p.sex ? ' · ' + esc(p.sex) : ''}` : 'Waiting for a live player snapshot'}</div>`;
+    <div class="ob-hero-line">${p.race ? `Level ${esc(obNum(p.level))} · ${esc(p.race)}${p.sex ? ' · ' + esc(p.sex) : ''}` : 'Waiting for a live player snapshot'}</div>`;
 }
 function attrMedallions(attrs) {
   return OB_ATTRS.map(a => `<div class="ob-attr">${obImg('menus/stats/stat_icon_large_' + a.toLowerCase(), '', a)}<b>${obNum(obPick(attrs, a))}</b><span>${a}</span></div>`).join('');
@@ -1022,10 +1024,10 @@ function guildWall(factions) {
   }).join('');
 }
 function wantedHtml(p) {
-  const b = Number(p.bounty) || 0;
+  const b = obNum(p.bounty);
   const meter = (lbl, v, cls) => `<div class="ob-fame"><span>${lbl}</span><div class="bar-wrap"><div class="bar-fill ${cls}" style="width:${Math.max(0, Math.min(100, Number(v) || 0))}%"></div></div><b>${obNum(v)}</b></div>`;
   return `<h3>${b ? 'Wanted by the Watch' : 'The Imperial Watch'}</h3>${obImg('menus/book/wantedposter', '0,0,512,690', 'Wanted poster')}
-    <div class="ob-bounty">${b ? esc(b) + ' septims' : 'No price on your head'}</div>${meter('Fame', p.fame, 'fp')}${meter('Infamy', p.infamy, 'infamy')}`;
+    <div class="ob-bounty">${b === '—' ? 'Bounty unknown' : b ? esc(b) + ' septims' : 'No price on your head'}</div>${meter('Fame', p.fame, 'fp')}${meter('Infamy', p.infamy, 'infamy')}`;
 }
 function obInitial(text) {
   const t = String(text || '').trim();
@@ -1084,13 +1086,13 @@ function renderPack() {
   const cnt = document.getElementById('pack-count');
   if (!Array.isArray(packItems) || packMissing) {
     if (cnt) cnt.textContent = '';
-    obSet('pack-list', `<div class="muted">${packMissing ? 'The installed OblivionAIChat.dll does not report your pack. Install the current plugin build to list everything you carry.' : 'Waiting for a live player snapshot…'}</div>`);
+    obSet('pack-list', `<div class="muted">${packMissing ? 'Equipment was reported without pack entries. Carrying totals are unavailable.' : 'Waiting for a live player snapshot…'}</div>`);
     return;
   }
   const q = (document.getElementById('pack-filter')?.value || '').trim().toLowerCase();
   const items = packItems.filter(i => !q || String(i.name).toLowerCase().includes(q));
   const total = packItems.reduce((n, i) => n + (Number(i.count) || 0), 0);
-  if (cnt) cnt.textContent = `(${packItems.length} kinds · ${total} items)`;
+  if (cnt) cnt.textContent = `(${packItems.length} kinds · ${total} reported items${packItems.length >= 250 ? ' · possibly partial' : ''})`;
   const known = new Set(OB_PACK_GROUPS.map(g => g[0]));
   const html = OB_PACK_GROUPS.map(([key, label, fallback]) => {
     const list = items.filter(i => (known.has(i.group) ? i.group : 'misc') === key)
@@ -1173,7 +1175,7 @@ const MAPCFG = {
   cellSize: 4096, unitsPerMeter: 70, unitScale: 1, localSpan: 10500,
   markerIcon: t => '/game-art?p=' + encodeURIComponent('menus50/map/world/world_map_icon_' + (t || 'door')),
   doorIcon: '/game-art?p=' + encodeURIComponent('menus50/map/local/local_map_icon_door_inactive'),
-  tintIcons: false, worldRelief: 2.0, font: '"Palatino Linotype", "Book Antiqua", Georgia, serif', tree: [70, 150, 62],
+  tintIcons: false, worldRelief: 1.0, font: '"Palatino Linotype", "Book Antiqua", Georgia, serif', tree: [70, 150, 62],
   tint: [214, 84, 52], hi: [255, 210, 142], soft: [236, 120, 76], edge: [246, 142, 70], ink: [8, 5, 9], rock: [138, 128, 122],
   ramp: [[30, 22, 30], [122, 96, 92], [226, 200, 176]], water: [18, 52, 78], void: [7, 5, 10],
   bg: '#07050a', dim: '#a99db4', neon: '#6cc4ff', bad: '#ff5f6d', label: '#ffe2b8', door: '#ffb27a',
@@ -1357,7 +1359,8 @@ function mapFrame() {
     return;
   }
   if (!mini && MAPV.view === 'world') {
-    $m('map-floor-label').hidden = true;
+    if ($m('map-floor-label')) $m('map-floor-label').hidden = true;
+    if ($m('map-noroofs')) $m('map-noroofs').hidden = true;
     mapDrawWorld3D(cv, ctx, g, W, H, dpr, pin);
   } else mapDrawLocal(cv, ctx, g, W, H, dpr, pin, mini);
   if (false && MAPCFG.magic && !mini && !inside) {
@@ -1627,7 +1630,8 @@ function mapEnsureGL(hudCanvas, W, H) {
       float ndl = clamp(nd, 0.0, 1.0);
       float shade = mix(0.62, 1.0, shadowLit());
       float groundMapped = 0.0;
-      if (vParam >= 0.0) {
+      bool groundSurface = abs(vParam + 1.0) > 0.0001 && abs(vParam + 1.25) > 0.0001;
+      if (groundSurface) {
         if (uGroundOn > 0.5) {
           vec2 uv = (vWorldXY - uGroundOrigin) / uGroundSpan;
           albedo = ${isGL2 ? 'texture' : 'texture2D'}(uGround, uv).rgb;
@@ -2172,7 +2176,7 @@ function mapNearestFloor(floors, z) {
   return i;
 }
 
-function mapFloorScale() { return 160 * MAPCFG.unitScale; }
+function mapFloorScale() { return 340 * MAPCFG.unitScale; }
 
 function mapFloorElevations(local, pinZ) {
   const us = MAPCFG.unitScale;
@@ -2202,8 +2206,17 @@ function mapFloorElevations(local, pinZ) {
     if (!buckets.size) {
       for (const door of local.doors || []) add(door.z || 0, 22000);
     }
+    const occupiedZ = [pinZ];
+    for (const door of local.doors || []) if (Number.isFinite(door.z)) occupiedZ.push(door.z);
+    for (const marker of local.markers || []) if (Number.isFinite(marker.z)) occupiedZ.push(marker.z);
+    for (const actor of (MAPV.data?.actors || [])) if (Number.isFinite(actor.z)) occupiedZ.push(actor.z);
+    for (const o of local.objects || []) {
+      if ((o[11] === 'prop' || o[11] === 'door') && Number.isFinite(o[2])) occupiedZ.push(o[2]);
+    }
+    const hasLifeNear = z => occupiedZ.some(oz => z >= oz - 120 * us && z <= oz + 85 * us);
     const walkable = [...surfaces.values()].filter(s => s.up >= s.area * .32 && s.up >= 45000 * us ** 2);
     const isCeiling = z => {
+      if (!hasLifeNear(z) && occupiedZ.length >= 3 && z > Math.max(...occupiedZ) + 95 * us) return true;
       if (!walkable.length) return false;
       const bin = Math.round(z / step);
       let area = 0, up = 0;
@@ -2241,15 +2254,25 @@ function mapFloorView(local, pinZ, mini = false) {
   const key = floors.map(Math.round).join(':') + '/' + current;
   if (selector && selector.dataset.floors !== key) {
     selector.dataset.floors = key;
-    selector.replaceChildren(new Option('Current floor', 'current'), new Option('All floors', 'all'),
-      ...floors.map((z, i) => new Option('Floor ' + (i + 1) + (i === current ? ' · You' : ''), String(i))));
+    selector.replaceChildren(
+      new Option('Current floor', 'current'),
+      new Option('All floors (no roofs)', 'all'),
+      new Option('All floors (with roofs)', 'all_roofs'),
+      ...floors.map((z, i) => new Option('Floor ' + (i + 1) + (i === current ? ' · You' : ''), String(i))),
+    );
     if (!Array.from(selector.options).some(option => option.value === MAPV.floor)) MAPV.floor = 'current';
     selector.value = MAPV.floor;
   }
-  const all = !mini && MAPV.floor === 'all';
+  const all = !mini && (MAPV.floor === 'all' || MAPV.floor === 'all_roofs');
+  const noRoofs = MAPV.floor === 'all_roofs' ? false : (MAPV.floor === 'all' ? true : mapNoRoofs());
+  const nrBtn = mini ? null : $m('map-noroofs');
+  if (nrBtn) {
+    nrBtn.classList.toggle('on', noRoofs);
+    nrBtn.setAttribute('aria-pressed', String(noRoofs));
+  }
   const picked = mini || MAPV.floor === 'current' || all ? current : Number(MAPV.floor);
   const selected = floors[picked] == null ? current : picked;
-  const view = { floors, current, selected, all, indices: all ? floors.map((_, i) => i) : [selected], gap: all ? mapFloorScale() : 0 };
+  const view = { floors, current, selected, all, noRoofs, indices: all ? floors.map((_, i) => i) : [selected], gap: all ? mapFloorScale() : 0 };
   view.bands = mapFloorBands(view);
   return view;
 }
@@ -2503,7 +2526,9 @@ function mapLocalSpriteFloor(view, z) {
 function mapDrawLocal(cv, ctx, g, W, H, dpr, pin, mini = false) {
   const local = MAPV.local, control = $m('map-floor-label'), HI = MAPCFG.hi;
   const inside = local && local.mode === 'interior';
-  if (!mini && control) control.hidden = !inside || !pin || !local.known || MAPV.localSpace !== mapPoseSpace(MAPV.pin.key);
+  const showFloorCtl = Boolean(inside && pin && local.known && MAPV.localSpace === mapPoseSpace(MAPV.pin.key));
+  if (!mini && control) control.hidden = !showFloorCtl;
+  if (!mini && $m('map-noroofs')) $m('map-noroofs').hidden = !showFloorCtl;
   if (!pin) return mapMessage(g, W, H, dpr, 'Waiting for your position from the game…');
   const space = mapPoseSpace(MAPV.pin.key);
   if (!local || MAPV.localSpace !== space) {
@@ -2632,6 +2657,7 @@ function mapDrawLocal(cv, ctx, g, W, H, dpr, pin, mini = false) {
     }
   }
 
+  let hoveredActor = null;
   for (const a of MAPV.data.actors || []) {
     const z = mapLocalSpriteFloor(view, a.z || 0);
     if (z === null) continue;
@@ -2642,7 +2668,11 @@ function mapDrawLocal(cv, ctx, g, W, H, dpr, pin, mini = false) {
     if (a.dead) mapLabel(g, '×', x - 5 * dpr, y + 5 * dpr, dpr, color, 16);
     else { g.fillStyle = color; g.beginPath(); g.arc(x, y, 4.2 * dpr, 0, Math.PI * 2); g.fill(); }
     const lx = x + 8 * dpr, ly = y - 4 * dpr;
-    if (!mini && !a.creature && a.name && claimLabel(lx, ly, a.name, 10.5)) {
+    const id = 'actor:' + a.id;
+    if (!mini && a.id && a.name) MAPV._hits.push({ x, y, r: 10 * dpr, m: { id, name: a.name } });
+    if (!mini && a.id && a.name && MAPV.hover?.m?.id === id) {
+      hoveredActor = { name: a.name, x: lx, y: ly, color };
+    } else if (!mini && !a.creature && a.name && claimLabel(lx, ly, a.name, 10.5)) {
       mapPillLabel(g, a.name, lx, ly, dpr, color, 10.5);
     }
   }
@@ -2660,6 +2690,7 @@ function mapDrawLocal(cv, ctx, g, W, H, dpr, pin, mini = false) {
     }
   }
 
+  if (hoveredActor) mapPillLabel(g, hoveredActor.name, hoveredActor.x, hoveredActor.y, dpr, hoveredActor.color, 10.5);
   if (pinArrow) mapArrow(g, pinArrow.x, pinArrow.y, pinArrow.angle, (mini || inside ? 0.85 : 1.1) * dpr, MAP_RGBA(HI, 1), inside);
   if (!mini) mapScale(g, W, H, dpr, 1 / k);
   if (!mini && MAPCFG.magic && ctx) mapDistrictKey(g, W, H, dpr, local._mainGPU?.districts);
@@ -2806,7 +2837,7 @@ function mapDrawWorld3D(cv, ctx, g, W, H, dpr, pin) {
   const { hdr } = terrain;
   const { z: zoom, c: center, wp, live, toR, fit } = mapWorldCamera(world, terrain, W, H, pin);
   const unit = hdr.cell / hdr.per_cell;
-  const relief = (MAPCFG.worldRelief || 2.3) / unit;
+  const relief = (MAPCFG.worldRelief || 1.0) / unit;
   const seaLevel = Number.isFinite(hdr.default_water) ? hdr.default_water : 0;
 
   if (ctx && (!terrain.gpu || terrain.gpu.ctx !== ctx)) {
@@ -3670,23 +3701,27 @@ function mapVertBounds(verts, b = null) {
 function mapInteriorBg() { return '#101113'; }
 
 /* Where a floor's doll's-house slice runs: just above a standing head, and below the next floor up. */
-function mapCutZ(floors, i, us) {
-  return Math.min(floors[i] + 165 * us, (floors[i + 1] ?? Infinity) - 24 * us);
+function mapCutZ(floors, i, us, noRoofs = true) {
+  if (!noRoofs && i + 1 >= floors.length) return Infinity;
+  return Math.min(floors[i] + (noRoofs ? 185 : 340) * us, (floors[i + 1] ?? Infinity) - 18 * us);
 }
 
 function mapFloorBands(view) {
-  const us = MAPCFG.unitScale, { floors, current, all, indices, gap } = view;
+  const us = MAPCFG.unitScale, { floors, current, all, indices, gap, noRoofs } = view;
   return indices.map(i => ({
-    level: floors[i], lift: i * gap, top: mapCutZ(floors, i, us),
-    bottom: Math.max(i > 0 ? mapCutZ(floors, i - 1, us) : -Infinity, floors[i] - (i > 0 ? 85 : 100) * us),
-    light: all && i !== current ? 0.84 : 1,
+    level: floors[i], lift: i * gap, top: mapCutZ(floors, i, us, noRoofs),
+    bottom: i > 0 ? mapCutZ(floors, i - 1, us, noRoofs) : -Infinity,
+    nextLevel: floors[i + 1] ?? Infinity,
+    noRoofs,
+    light: all && i !== current ? 0.88 : 1,
   }));
 }
 
 function mapLocalGPUKey(view) {
   const region = MAPV.localGen + '|' + MAPV.shapeGen;
   if (!view) return region + '|ext';
-  return region + '|' + view.gap + '|' + view.bands.map(b => [b.level, b.bottom, b.top, b.light].join(',')).join(';');
+  return region + '|' + (view.noRoofs ? 'nr1' : 'nr0') + '|' + view.gap + '|' +
+    view.bands.map(b => [b.level, b.bottom, b.top, b.light].join(',')).join(';');
 }
 
 /* A triangle kept between bot <= z <= top: the clipped polygon and, where it crossed the top, the slice segment. */
@@ -3751,19 +3786,16 @@ function mapInteriorObject(target, lines, source, object, bands, cs, sn, structu
   }
   const { pos, tri, part, uv } = mesh, cols = mesh.cols.map(grade);
   const modelBottom = z + source.m.bb[2] * scale, modelTop = z + source.m.bb[5] * scale;
-  const visibleBands = bands.filter(({ bottom, top, level }) => {
-    if (modelTop < bottom || modelBottom > top) return false;
-    // A ceiling or wall hanging from below can end just short of the next floor's surface.
-    const lowest = structure ? bottom : level - 36 * us;
-    return modelBottom >= lowest || modelTop >= level + (structure ? -4 : 8) * us;
-  });
+  const modelSpanZ = modelTop - modelBottom;
+  const visibleBands = bands.filter(({ bottom, top }) => modelTop >= bottom && modelBottom <= top);
   if (!visibleBands.length) return;
   const points = Array.from({ length: pos.length / 3 }, (_, j) => {
     const a = pos[j * 3], b = pos[j * 3 + 1];
     return [x + a * cs + b * sn, y - a * sn + b * cs, z + pos[j * 3 + 2] * scale, uv?.[j * 2] ?? 0, uv?.[j * 2 + 1] ?? 0];
   });
   const rim = [0.095, 0.095, 0.095];
-  for (const { lift, top, bottom, light } of visibleBands) {
+  for (const { level, lift, top, bottom, nextLevel, noRoofs, light } of visibleBands) {
+    const roofCutZ = level + 118 * us;
     const palette = cols.map(c => shade(c, light)), defaultColor = shade(fallback, light);
     const ink = shade(rim, light);
     const raised = p => lift ? [p[0], p[1], p[2] + lift] : p;
@@ -3776,6 +3808,16 @@ function mapInteriorObject(target, lines, source, object, bands, cs, sn, structu
       const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
       const len = Math.hypot(nx, ny, nz);
       if (len < 1e-6) continue;
+      const nzUnit = nz / len;
+      if (noRoofs && structure) {
+        const zMid = (p0[2] + p1[2] + p2[2]) / 3;
+        const nearNextWalkable = Number.isFinite(nextLevel) && Math.abs(zMid - nextLevel) <= 36 * us && nzUnit > 0.45;
+        if (!nearNextWalkable) {
+          if (nzUnit < -0.45 && zMid > level + 72 * us) continue;
+          if (Math.abs(nzUnit) > 0.65 && zMid > roofCutZ && (zMax - zMin) < 42 * us) continue;
+          if (Math.abs(nzUnit) > 0.65 && modelSpanZ < 48 * us && modelBottom > roofCutZ) continue;
+        }
+      }
       const material = part[t], col = palette[material] || defaultColor;
       const norm = (nz < 0 ? -1 : 1) / len;
       const path = uv && mesh.tp[material];
@@ -3840,10 +3882,6 @@ function mapLocalTilt(inside) {
   return inside ? Math.min(1.5, MAPV.tilt + .14) : MAPV.tilt;
 }
 
-function mapIsTreeBillboard(path) {
-  return typeof path === 'string' && path.toLowerCase().startsWith('textures\\trees\\billboards\\');
-}
-
 function mapIsFin(p0, p1, p2) {
   const xs = [p0[0], p1[0], p2[0]], ys = [p0[1], p1[1], p2[1]], zs = [p0[2], p1[2], p2[2]];
   const w = Math.hypot(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
@@ -3898,53 +3936,6 @@ function mapGroundAtlas(ctx, local) {
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, atlasN, atlasN, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
   gl.bindTexture(gl.TEXTURE_2D, null);
   return { tex, origin: [(cgx - R) * size, (cgy - R) * size], span: [cells * size, cells * size] };
-}
-
-function mapGroundDetail(ctx, local, detail) {
-  const n = local.ground_detail_n;
-  if (n !== 512 || !local.lands?.length || !local.cell) return null;
-  const [cx, cy] = local.cell, gl = ctx.gl;
-  let queue = local._groundDetailQueue;
-  if (!queue) {
-    const tiles = local.lands
-      .filter(({ gx, gy }) => Math.abs(gx - cx) <= 1 && Math.abs(gy - cy) <= 1)
-      .map(({ gx, gy }) => ({ gx, gy, distance: (gx - cx) ** 2 + (gy - cy) ** 2 }));
-    tiles.sort((a, b) => a.distance - b.distance);
-    queue = local._groundDetailQueue = { tiles, next: 0 };
-  }
-  MAPV._groundLoads ||= 0;
-  while (queue.next < queue.tiles.length && MAPV._groundLoads < 2) {
-    const tile = queue.tiles[queue.next++];
-    const params = new URLSearchParams({ w: local.world || '', x: tile.gx, y: tile.gy });
-    MAPV._groundLoads++;
-    mapGet(MAP_API + '/ground?' + params, true).then(buffer => {
-      if (MAPV.local !== local || buffer.byteLength !== n * n * 3) return;
-      const rgb = new Uint8Array(buffer), rgba = new Uint8Array(n * n * 4);
-      for (let src = 0, dst = 0; src < rgb.length; src += 3, dst += 4) {
-        rgba[dst] = rgb[src]; rgba[dst + 1] = rgb[src + 1]; rgba[dst + 2] = rgb[src + 2]; rgba[dst + 3] = 255;
-      }
-      tile.rgba = rgba;
-    }).catch(() => {}).finally(() => { MAPV._groundLoads--; mapKick(); });
-  }
-  const arrived = queue.tiles.filter(tile => tile.rgba && !detail?.uploaded.has(tile));
-  if (!arrived.length) return detail;
-  if (!detail) {
-    const tex = gl.createTexture(), size = local.cell_size || MAPCFG.cellSize;
-    if (!tex) return null;
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, n * 3, n * 3, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    detail = { tex, origin: [(cx - 1) * size, (cy - 1) * size], span: [3 * size, 3 * size], uploaded: new Set() };
-  } else gl.bindTexture(gl.TEXTURE_2D, detail.tex);
-  for (const tile of arrived) {
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, (tile.gx - cx + 1) * n, (tile.gy - cy + 1) * n, n, n, gl.RGBA, gl.UNSIGNED_BYTE, tile.rgba);
-    detail.uploaded.add(tile);
-  }
-  gl.bindTexture(gl.TEXTURE_2D, null);
-  return detail;
 }
 
 function map2dNorth(g, dpr) {
@@ -4054,6 +4045,74 @@ function mapDrawAlbedo(ctx, gpu, cam, opts) {
   }
 }
 
+function mapGroundDetail(ctx, local, detail) {
+  const n = local.ground_detail_n;
+  if (!Number.isFinite(n) || n < 128 || !local.lands?.length || !local.cell) return null;
+  const [cx, cy] = local.cell, gl = ctx.gl;
+  let queue = local._groundDetailQueue;
+  if (!queue) {
+    const tiles = local.lands
+      .filter(({ gx, gy }) => Math.abs(gx - cx) <= 1 && Math.abs(gy - cy) <= 1)
+      .map(({ gx, gy }) => ({ gx, gy, distance: (gx - cx) ** 2 + (gy - cy) ** 2 }));
+    tiles.sort((a, b) => a.distance - b.distance);
+    queue = local._groundDetailQueue = { tiles };
+  }
+  MAPV._groundLoads ||= 0;
+  const now = performance.now();
+  for (const tile of queue.tiles) {
+    if (MAPV._groundLoads >= 2) break;
+    if (tile.rgba || tile.loading || (tile.nextTry && tile.nextTry > now)) continue;
+    tile.loading = true;
+    const params = new URLSearchParams({ w: local.world || '', x: tile.gx, y: tile.gy });
+    MAPV._groundLoads++;
+    mapGet(MAP_API + '/ground?' + params, true).then(buffer => {
+      if (MAPV.local !== local || buffer.byteLength !== n * n * 3) throw new Error('ground tile unavailable');
+      const rgb = new Uint8Array(buffer), rgba = new Uint8Array(n * n * 4);
+      for (let src = 0, dst = 0; src < rgb.length; src += 3, dst += 4) {
+        rgba[dst] = rgb[src]; rgba[dst + 1] = rgb[src + 1]; rgba[dst + 2] = rgb[src + 2]; rgba[dst + 3] = 255;
+      }
+      tile.rgba = rgba;
+    }).catch(() => {
+      tile.nextTry = performance.now() + 1500;
+    }).finally(() => {
+      tile.loading = false;
+      MAPV._groundLoads--;
+      mapKick();
+    });
+  }
+  const arrived = queue.tiles.filter(tile => tile.rgba && !detail?.uploaded.has(tile));
+  if (!arrived.length) return detail;
+  if (!detail) {
+    const tex = gl.createTexture(), size = local.cell_size || MAPCFG.cellSize;
+    if (!tex) return null;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, n * 3, n * 3, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    detail = { tex, origin: [(cx - 1) * size, (cy - 1) * size], span: [3 * size, 3 * size], uploaded: new Set() };
+  } else gl.bindTexture(gl.TEXTURE_2D, detail.tex);
+  for (const tile of arrived) {
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, (tile.gx - cx + 1) * n, (tile.gy - cy + 1) * n, n, n, gl.RGBA, gl.UNSIGNED_BYTE, tile.rgba);
+    detail.uploaded.add(tile);
+  }
+  gl.bindTexture(gl.TEXTURE_2D, null);
+  return detail;
+}
+
+function mapIsTreeBillboard(path) {
+  return typeof path === 'string' && path.toLowerCase().startsWith('textures\\trees\\billboards\\');
+}
+
+function mapNoRoofs() {
+  if (MAPV.noRoofs === undefined) {
+    try { MAPV.noRoofs = localStorage.getItem('sentient_map_noroofs') !== '0'; }
+    catch (e) { MAPV.noRoofs = true; }
+  }
+  return Boolean(MAPV.noRoofs);
+}
+
 function mapCompass(g, W, dpr, north = Math.atan2(Math.sin(MAPV.azimuth), Math.cos(MAPV.azimuth) * Math.sin(MAPV.tilt))) {
   const x = W - 28 * dpr, y = 31 * dpr;
   g.strokeStyle = MAP_RGBA(MAPCFG.tint, .55); g.lineWidth = 1.5 * dpr;
@@ -4091,7 +4150,10 @@ function mapOrbit(azimuth, tilt) {
 function mapSetView(view) {
   MAPV.view = view;
   MAPV.hover = null; MAPV._hits = [];
-  if (view === 'world') $m('map-floor-label').hidden = true;
+  if (view === 'world') {
+    if ($m('map-floor-label')) $m('map-floor-label').hidden = true;
+    if ($m('map-noroofs')) $m('map-noroofs').hidden = true;
+  }
   mapPanels(); mapKick();
 }
 
@@ -4149,7 +4211,41 @@ function mapWire() {
   $m('map-orbit-right').onclick = () => mapOrbit(MAPV.azimuth + Math.PI / 8, MAPV.tilt);
   $m('map-follow').onclick = () => { MAPV.follow = !MAPV.follow; mapPanels(); mapKick(); };
   $m('map-all').onclick = () => { MAPV.showAll = !MAPV.showAll; mapPanels(); mapKick(); };
-  $m('map-floor').onchange = e => { MAPV.floor = e.target.value; mapKick(); };
+  $m('map-floor').onchange = e => {
+    MAPV.floor = e.target.value;
+    if (MAPV.floor === 'all') MAPV.noRoofs = true;
+    else if (MAPV.floor === 'all_roofs') MAPV.noRoofs = false;
+    mapKick();
+  };
+  const floorLabel = $m('map-floor-label') || $m('map-floor')?.parentElement;
+  if (floorLabel && !$m('map-noroofs')) {
+    const sampleBtn = $m('map-follow') || $m('map-all');
+    const nrBtn = document.createElement('button');
+    nrBtn.id = 'map-noroofs';
+    nrBtn.type = 'button';
+    if (sampleBtn?.className) nrBtn.className = sampleBtn.className.replace(/\bon\b/g, '').trim();
+    nrBtn.textContent = 'NO ROOFS';
+    nrBtn.title = 'Hide interior roofs and ceilings so all floors stay unobscured';
+    nrBtn.hidden = Boolean(floorLabel.hidden);
+    nrBtn.classList.toggle('on', mapNoRoofs());
+    nrBtn.setAttribute('aria-pressed', String(mapNoRoofs()));
+    nrBtn.onclick = () => {
+      MAPV.noRoofs = !mapNoRoofs();
+      try { localStorage.setItem('sentient_map_noroofs', MAPV.noRoofs ? '1' : '0'); } catch (e) {}
+      if (MAPV.floor === 'all_roofs' && MAPV.noRoofs) {
+        MAPV.floor = 'all';
+        if ($m('map-floor')) $m('map-floor').value = 'all';
+      } else if (MAPV.floor === 'all' && !MAPV.noRoofs) {
+        MAPV.floor = 'all_roofs';
+        if ($m('map-floor')) $m('map-floor').value = 'all_roofs';
+      }
+      nrBtn.classList.toggle('on', MAPV.noRoofs);
+      nrBtn.setAttribute('aria-pressed', String(MAPV.noRoofs));
+      mapPanels();
+      mapKick();
+    };
+    floorLabel.insertAdjacentElement('afterend', nrBtn);
+  }
   $m('map-places').addEventListener('click', ev => {
     const li = ev.target.closest('li[data-mx]'), w = MAPV.data && MAPV.data.world, t = w && MAPV.terrain[w.world];
     if (!li || !t) return;
@@ -4178,7 +4274,16 @@ function mapPanels() {
   if ($m('map-status')) $m('map-status').textContent = st.state === 'ready' ? st.plugins + ' plugins · ' + (st.load_order_source || '') + (d.age != null ? ' · position ' + (d.age < 3 ? 'live' : Math.round(d.age) + ' s old') : ' · no live position yet') : st.state === 'error' ? 'Map error: ' + st.error : 'Reading your load order…';
   if (!$m('map-actors')) return;
   const px = p ? p.x : 0, py = p ? p.y : 0;
-  const actors = (d.actors || []).map(a => Object.assign({ dist:Math.hypot(a.x - px, a.y - py) }, a)).sort((a, b) => a.dist - b.dist).slice(0, 14);
+  const actors = (d.actors || []).map(a => Object.assign({ dist:Math.hypot(a.x - px, a.y - py) }, a)).sort((a, b) => a.dist - b.dist);
+  const phases = {
+    gathering: 'Gathering NPCs', preparing: 'Preparing dialogue', speaking: 'NPCs talking',
+    between_lines: 'Conversation in progress', player_conversation: 'Player conversation',
+    waiting: 'Waiting for a nearby conversation', listen_off: 'Listen-in off',
+  };
+  const _stEl = $m('map-actor-status');
+  if (_stEl) _stEl.textContent = !p || d.age == null ? 'Waiting for the game…' :
+    d.age > 5 ? 'Last seen: ' + actors.length + ' actors · feed paused' :
+    actors.length + ' tracked · ' + (phases[d.scene_phase] || 'Live');
   $m('map-actors').innerHTML = actors.length ? actors.map(a => '<li><span class="dot ' + (a.dead ? 'dead' : (a.hostile || (a.disposition != null && a.disposition <= 0)) ? 'hostile' : a.creature ? 'crit' : '') + '"></span><span class="grow">' + mapEsc(a.name || 'Unknown') + (a.dead ? ' <span class="muted small">(dead)</span>' : '') + '</span><span class="muted small">' + mapDist(a.dist) + ' ' + mapBearing(a.x - px, a.y - py) + '</span></li>').join('') : '<li class="muted">No one nearby.</li>';
   const doors = (l.doors || []).filter(x => x.to).map(x => Object.assign({ dist:Math.hypot(x.x - px, x.y - py) }, x)).sort((a, b) => a.dist - b.dist);
   const seen = new Set();
@@ -4269,13 +4374,13 @@ async function loadStatus() {
     <div class="card"><h3>World &amp; Whereabouts</h3>
       <div class="stat-line"><b>${esc(p.cell || 'Waiting for Oblivion snapshot')}</b> ${p.interior ? '<span class="pill">Interior</span>' : (p.in_town ? '<span class="pill info">Walled City</span>' : '<span class="pill">Outdoors</span>')}</div>
       <div class="muted">${esc(p.whereabouts || '')}</div>
-      <div class="stat-line">${esc(p.date_label ? p.date_label + ' • ' : '')}Day ${(p.game_days || 0).toFixed(2)} • Hour ${(p.game_hour || 12).toFixed(1)} • ${esc(p.weather || 'Clear')}</div>
+      <div class="stat-line">${esc(p.date_label ? p.date_label + ' • ' : '')}Day ${(p.game_days || 0).toFixed(2)} • Hour ${(p.game_hour || 12).toFixed(1)} • ${esc(p.weather || 'Unknown')}</div>
     </div>
     <div class="card"><h3>Live Player Telemetry</h3>
-      <div class="stat-line"><b>${esc(p.name || 'Traveler')}</b> <span class="muted">Lvl ${p.level || 1} ${esc(p.race || '')} ${esc(p.class_name || '')}</span></div>
+      <div class="stat-line"><b>${esc(p.name || 'Traveler')}</b> <span class="muted">Lvl ${obNum(p.level)} ${esc(p.race || '')} ${esc(p.class_name || '')}</span></div>
       <div class="muted">HP ${Math.round(p.hp ?? 100)}/${Math.round(p.base_hp ?? 100)} • MP ${Math.round(p.mp ?? 100)}/${Math.round(p.base_mp ?? 100)} • FP ${Math.round(p.fp ?? 100)}/${Math.round(p.base_fp ?? 100)}</div>
       <div class="bar-wrap"><div class="bar-fill" style="width:${pct(p.hp ?? 100, p.base_hp ?? 100)}%"></div></div>
-      <div class="stat-line" style="margin-top:6px">Gold: <b>${p.gold || 0}</b> • Bounty: <b>${p.bounty || 0}</b> • Fame/Infamy: <b>${p.fame || 0}/${p.infamy || 0}</b></div>
+      <div class="stat-line" style="margin-top:6px">Gold: <b>${obNum(p.gold)}</b> • Bounty: <b>${obNum(p.bounty)}</b> • Fame/Infamy: <b>${obNum(p.fame)}/${obNum(p.infamy)}</b></div>
       <div class="row" style="margin-top:4px">${weaponState} ${p.sneaking ? '<span class="pill warn">Sneaking</span>' : ''} ${p.in_combat ? '<span class="pill err">Combat</span>' : ''}</div>
       <div class="muted" style="margin-top:6px">Gear: ${esc(gearText)}</div>
       <div class="muted">Factions: ${esc(facText)}</div>
@@ -4350,9 +4455,9 @@ function renderPlayerViews(s) {
   const skills = p.skills || {};
   const attributes = p.attributes || {};
   const stats = p.stats || {};
-  const hp = `${Math.round(p.hp ?? 0)} / ${Math.round(p.base_hp ?? 0)}`;
-  const mp = `${Math.round(p.mp ?? 0)} / ${Math.round(p.base_mp ?? 0)}`;
-  const fp = `${Math.round(p.fp ?? 0)} / ${Math.round(p.base_fp ?? 0)}`;
+  const hp = `${obNum(p.hp)} / ${obNum(p.base_hp)}`;
+  const mp = `${obNum(p.mp)} / ${obNum(p.base_mp)}`;
+  const fp = `${obNum(p.fp)} / ${obNum(p.base_fp)}`;
   const location = p.whereabouts || p.cell || 'Cyrodiil';
   const gear = p.equipment_detailed || p.equipment || [];
   const factions = p.factions_detailed || p.factions || [];
@@ -4368,8 +4473,8 @@ function renderPlayerViews(s) {
   }).join('') || '<div class="muted">No equipped items were reported.</div>';
 
   document.getElementById('character-cards').innerHTML = `
-    <div class="card">${ledgerRow('Identity', p.name || 'Traveler')}${ledgerRow('Race / sex', `${p.race || 'Unknown'} / ${p.sex || 'Unknown'}`)}${ledgerRow('Class / level', `${p.class_name || 'Adventurer'} / ${p.level || 1}`)}</div>
-    <div class="card">${ledgerRow('Whereabouts', location)}${ledgerRow('Date', p.date_label || 'Waiting for calendar')}${ledgerRow('Weather', p.weather || 'Clear')}${ledgerRow('World state', p.in_combat ? 'Combat' : (p.sneaking ? 'Sneaking' : 'At ease'))}</div>
+    <div class="card">${ledgerRow('Identity', p.name || 'Traveler')}${ledgerRow('Race / sex', `${p.race || 'Unknown'} / ${p.sex || 'Unknown'}`)}${ledgerRow('Class / level', `${p.class_name || 'Unknown'} / ${obNum(p.level)}`)}</div>
+    <div class="card">${ledgerRow('Whereabouts', location)}${ledgerRow('Date', p.date_label || 'Waiting for calendar')}${ledgerRow('Weather', p.weather || 'Unknown')}${ledgerRow('World state', p.in_combat == null ? 'Unknown' : p.in_combat ? 'Combat' : p.sneaking == null ? 'Out of combat' : (p.sneaking ? 'Sneaking' : 'At ease'))}</div>
     <div class="card">${ledgerRow('Health', hp)}${ledgerRow('Magicka', mp)}${ledgerRow('Fatigue', fp)}${ledgerRow('Armor rating', p.armor_rating ?? 'Unavailable')}</div>`;
   const attributeRows = Object.entries(attributes).sort((a,b) => a[0].localeCompare(b[0])).map(([name,value]) => ledgerRow(name, value)).join('') || '<div class="muted">No attribute snapshot available yet.</div>';
   const statLabels = {
@@ -4391,8 +4496,8 @@ function renderPlayerViews(s) {
   document.getElementById('spellbook').innerHTML = spellbookHtml(p.spells);
 
   document.getElementById('inventory-cards').innerHTML = `
-    <div class="card ob-purse">${obImg('menus/icons/clutter/icongold', '', 'Gold')}${ledgerRow('Gold', p.gold || 0)}${ledgerRow('Armor rating', p.armor_rating ?? 'Unavailable')}${ledgerRow('Clothing value', p.clothing_value || 0)}</div>
-    <div class="card">${ledgerRow('Equipped weapon', p.equipped_weapon || 'None reported')}${ledgerRow('Combat state', p.in_combat ? 'In combat' : 'Not in combat')}${ledgerRow('Fists', p.fists_out ? 'Raised' : 'Lowered')}</div>`;
+    <div class="card ob-purse">${obImg('menus/icons/clutter/icongold', '', 'Gold')}${ledgerRow('World update', s.world_age_seconds == null ? 'Time unknown' : s.world_age_seconds + 's ago')}${ledgerRow('Gold', obNum(p.gold))}${ledgerRow('Armor rating', p.armor_rating ?? 'Unavailable')}${ledgerRow('Clothing value', obNum(p.clothing_value))}</div>
+    <div class="card">${ledgerRow('Equipped weapon', p.equipped_weapon || 'None reported')}${ledgerRow('Combat state', p.in_combat == null ? 'Unknown' : p.in_combat ? 'In combat' : 'Not in combat')}${ledgerRow('Fists', p.fists_out == null ? 'Unknown' : p.fists_out ? 'Raised' : 'Lowered')}</div>`;
   void gearRows;
   packItems = Array.isArray(p.inventory) ? p.inventory : null;
   packMissing = !!packItems && !packItems.length && gear.length > 0;
@@ -4718,18 +4823,20 @@ async function loadSettings() {
   const s = d.settings || {};
   const field = (k, lbl) => `<label>${lbl}</label><input id="set-${k}" value="${esc(s[k] ?? '')}" />`;
   document.getElementById('settings-form').innerHTML = `
-    <div class="notice-note"><b>Voice-only control:</b> this panel has no typed Quick Chat. Hotkey values below reflect the current Oblivion bridge settings.</div>
+    <div class="notice-note"><b>Voice-only control:</b> this panel has no typed Quick Chat. The bridge keeps your configured keys. F7 also toggles the microphone and F8 toggles listening independently.</div>
     <div class="grid">
       <div>${field('backend','Model Backend (local / gemini)')}${field('model','Local Model Name')}${field('openai_base_url','Local OpenAI Base URL')}${field('actions_enabled','Enable Gameplay Actions (1/0)')}${field('auto_open_browser','Auto-Open Browser Panel (1/0)')}${field('show_console','Show Live Python Console Window (1/0)')}</div>
       <div>${field('clone_server_url','Voice Clone Server URL')}${field('stt_url','Whisper STT URL')}${field('radiant','Radiant NPC Talks (1/0)')}${field('ambient_barks','Ambient Barks (1/0)')}</div>
       <div>${field('hotkey_talk','Talk / Greet NPC Hotkey (default K)')}${field('hotkey_mic','Mic Toggle Hotkey (default V)')}${field('hotkey_listen','Listen In Hotkey (default L)')}${field('hotkey_describe','Speak to NPCs Hotkey (default O)')}${field('hotkey_accept','Accept Item (Y)')}${field('hotkey_decline','Decline Item (N)')}</div>
     </div>
+    <label style="display:flex;gap:8px;align-items:center;margin-top:10px"><input type="checkbox" id="set-male_npcs_flirt" style="width:auto" ${s.male_npcs_flirt === '1' ? 'checked' : ''} /> Male NPCs flirt with the player (off: only women and allowed female creatures do; applies on the next line)</label>
     <div class="muted">Target INI: ${esc(d.ini_path || '')}</div>`;
 }
 async function saveSettings() {
   const keys = ['backend','model','openai_base_url','actions_enabled','auto_open_browser','show_console','clone_server_url','stt_url','radiant','ambient_barks','hotkey_talk','hotkey_mic','hotkey_listen','hotkey_describe','hotkey_accept','hotkey_decline'];
   const body = {};
   for (const k of keys) body[k] = document.getElementById('set-' + k).value;
+  body.male_npcs_flirt = document.getElementById('set-male_npcs_flirt').checked ? '1' : '0';
   const res = await api('/api/settings', { method: 'POST', body: JSON.stringify(body) });
   document.getElementById('settings-status').textContent = res.ok ? 'Saved to INI & applied live in bridge.' : (res.error || 'Error');
   loadStatus();
@@ -4864,7 +4971,8 @@ class WebPanelServer:
     def start(self) -> int:
         try:
             _map_service(self.engine)  # index the load order in the background so the map is ready when opened
-        except Exception:
+        except Exception as _err:
+            _logging.getLogger("oblivion_bridge").warning("[web_panel.py:4972] failed: _map_service(self.engine): %r", _err)
             pass
         engine = self.engine
         art = GameAssets(engine.config.root)
@@ -5218,7 +5326,7 @@ class WebPanelServer:
                     if blob is None:
                         self._send_json({"error": "Ground tile not found"}, HTTPStatus.NOT_FOUND)
                     else:
-                        self._send_bytes(blob, "application/octet-stream", cache_control="public, max-age=86400")
+                        self._send_bytes(blob, "application/octet-stream")
                     return
                 if path == "/api/map/terrain":
                     lm = _map_service(engine)
@@ -5345,6 +5453,7 @@ class WebPanelServer:
                                 "model": cfg.model,
                                 "openai_base_url": cfg.openai_base_url,
                                 "actions_enabled": "1" if cfg.actions_enabled else "0",
+                                "male_npcs_flirt": _ini_value(cfg.root, "Romance", "MaleNpcsFlirt", "0"),
                                 "auto_open_browser": "1" if cfg.auto_open_browser else "0",
                                 "show_console": "1" if cfg.show_console else "0",
                                 "clone_server_url": cfg.clone_server_url,
@@ -5576,6 +5685,14 @@ def _resolve_ini_write_path(root: Path) -> Path:
     return root / "plugin" / "build" / "OblivionAIChat.ini"
 
 
+def _ini_value(root: Path, section: str, key: str, default: str) -> str:
+    parser = configparser.ConfigParser(interpolation=None)
+    path = _resolve_ini_write_path(root)
+    if path.is_file():
+        parser.read(path, encoding="utf-8")
+    return parser.get(section, key, fallback=default).strip() or default
+
+
 def _write_ini_settings(root: Path, values: dict[str, Any]) -> tuple[bool, str]:
     path = _resolve_ini_write_path(root)
     parser = configparser.ConfigParser(interpolation=None)
@@ -5600,6 +5717,7 @@ def _write_ini_settings(root: Path, values: dict[str, Any]) -> tuple[bool, str]:
         "hotkey_describe": ("Hotkeys", "Describe"),
         "hotkey_accept": ("Hotkeys", "Accept"),
         "hotkey_decline": ("Hotkeys", "Decline"),
+        "male_npcs_flirt": ("Romance", "MaleNpcsFlirt"),
     }
     try:
         for field, (section, key) in mapping.items():

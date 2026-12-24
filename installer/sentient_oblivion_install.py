@@ -17,7 +17,7 @@ PACKAGE_ROOT = Path(__file__).resolve().parent
 CFG = oc.GAMES["oblivion"]
 INI = Path("Data/OBSE/Plugins/OblivionAIChat.ini")
 FLAT_INI = Path(*INI.parts[1:])
-LAUNCH_FILES = ("sentient_oneclick.py", "sentient_mo2.py", "sentient_mo2_start.py", "sentient_oblivion_install.py", CFG["launcher"])
+LAUNCH_FILES = ("sentient_oneclick.py", "sentient_mo2.py", "sentient_mo2_start.py", "sentient_oblivion_install.py", CFG["launcher"], "release_manifest.json")
 
 
 def default_game_root() -> Path:

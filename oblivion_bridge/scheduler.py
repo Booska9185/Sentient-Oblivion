@@ -16,7 +16,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from .backends import BackendError, ModelStream
+from .backends import BackendError, ModelStream, last_model_end
 from .config import SceneSettings
 from .hearing import distance, player_hears_npc
 from .models import Actor, World
@@ -28,6 +28,9 @@ RADIANT = "radiant"
 BACKGROUND = "background"
 
 _PRIORITY = {PLAYER: 0, RADIANT: 1, BACKGROUND: 2}
+# Background work (evolving bios) starts only after the model has been quiet this long, so the GPU gets
+# room for the game between conversations instead of running bios back to back.
+BACKGROUND_QUIET_S = 8.0
 
 
 @dataclass(eq=False)
@@ -108,6 +111,8 @@ class ModelWorker:
 
     def cancel(self, job: Job) -> None:
         with self._cond:
+            if not job.cancelled:
+                log.info("Model job cancelled: %s", getattr(job, "kind", "?"))
             job.cancelled = True
             if job in self._queue:
                 self._queue.remove(job)
@@ -148,6 +153,11 @@ class ModelWorker:
                     self._cond.wait()
                 if self._stopping:
                     return
+                if self._queue[0].kind == BACKGROUND:
+                    quiet = time.monotonic() - last_model_end()
+                    if quiet < BACKGROUND_QUIET_S:
+                        self._cond.wait(BACKGROUND_QUIET_S - quiet)  # a player or radiant job may arrive first
+                        continue
                 job = self._current = self._queue.popleft()
             try:
                 self._execute(job)
@@ -164,6 +174,11 @@ class ModelWorker:
             # Background work may explicitly use a lower-priority backend
             # (the evolving-bio writer is pinned to the configured local
             # LM Studio model).  Player and radiant jobs keep the normal path.
+            prepare = job.extra.get("prepare")
+            if prepare is not None:
+                prepare(job, lambda stream: self._attach(job, stream))
+                if job.cancelled:
+                    return
             backend_factory = job.extra.get("backend_factory")
             backend = backend_factory() if callable(backend_factory) else self._backend()
             kwargs: dict[str, Any] = {
@@ -174,6 +189,8 @@ class ModelWorker:
             }
             if job.messages:
                 kwargs["messages"] = job.messages
+            if job.extra.get("response_schema") is not None:
+                kwargs["response_schema"] = job.extra["response_schema"]
             pieces = backend.stream(job.system, job.user, **kwargs)
             for piece in pieces:
                 if job.first_text_at is None:
@@ -257,10 +274,8 @@ class RadiantScheduler:
             reasons.append("sleeping")
         if world.cell.interior and actor.room_los is False and not actor.in_combat:
             reasons.append("separate-room")
-        if actor.talking:
-            reasons.append("talking")
-        if actor.travelling and not allow_travelling:
-            reasons.append(f"travelling:{actor.package}")
+        if not allow_travelling and actor.package in {"ambush", "fleenotcombat", "accompany"}:
+            reasons.append(f"package:{actor.package}")
         if actor.ref in busy:
             reasons.append("scene-busy")
         if not ignore_cooldown:
@@ -341,13 +356,12 @@ class RadiantScheduler:
         With *size* (the DM's cast size) the group is filled with the nearest free NPCs within the rendezvous range
         of the first speaker; they walk over before the talk starts (scene.py gathering phase)."""
         self.last_rejections = []
-        # Radiant AI scenes intentionally take precedence over vanilla travel/escort packages in every space.
-        # Combatants may speak while they fight; scene.py avoids restraining or gathering them.
+        # Leave travel and quest packages to the game.
         free = [
             actor for actor in world.actors
             if self._free(
                 actor, world, busy, now, ignore_cooldown=force,
-                allow_travelling=True, allow_combat=True,
+                allow_travelling=False, allow_combat=True,
             )
         ]
         if len(free) < 2:
@@ -357,7 +371,7 @@ class RadiantScheduler:
                     continue
                 reasons = self._eligibility_reasons(
                     actor, world, busy, now, ignore_cooldown=force,
-                    allow_travelling=True, allow_combat=True,
+                    allow_travelling=False, allow_combat=True,
                 )
                 if not reasons:
                     reasons = ["not-pairable"]
@@ -388,7 +402,7 @@ class RadiantScheduler:
             # the player overhears; the others can be recruited from farther away and walk over (scene gathering).
             recruits = [
                 r for r in world.actors
-                if self._recruitable(r, world, busy, now, allow_travelling=True, allow_combat=True)
+                if self._recruitable(r, world, busy, now, allow_travelling=False, allow_combat=True)
             ]
             pair_limit = self.settings.radiant_recruit_units
             pairs = [
@@ -437,7 +451,7 @@ class RadiantScheduler:
                 c for c in world.actors
                 if self._recruitable(
                     c, world, busy, now, ignore_cooldown=force,
-                    allow_travelling=True, allow_combat=True,
+                    allow_travelling=False, allow_combat=True,
                 )
                 and (not c.in_combat or distance(c.pos, a.pos) <= self.settings.radiant_units)
             ]
@@ -474,7 +488,7 @@ class RadiantScheduler:
         candidates = [
             actor
             for actor in world.actors
-            if self._free(actor, world, busy, now, allow_travelling=True, allow_combat=True)
+            if self._free(actor, world, busy, now, allow_travelling=False, allow_combat=True)
             and now >= self._bark_until.get(actor.ref, 0.0)
         ]
         log.info(

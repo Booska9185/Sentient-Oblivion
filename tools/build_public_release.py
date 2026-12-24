@@ -186,6 +186,7 @@ def _source_files() -> list[tuple[Path, str]]:
         (ROOT / "Data" / "esm_qust.csv", "Data/esm_qust.csv"),
     ]
     files.extend((path, f"Data/oblivion_bridge/{path.name}") for path in sorted((ROOT / "oblivion_bridge").glob("*.py")))
+    files.append((ROOT / "sentient_core" / "conduct.py", "Data/sentient_core/conduct.py"))
     files.extend(
         (path, f"Data/cyrodiil_knowledge/{path.relative_to(ROOT / 'Data' / 'cyrodiil_knowledge').as_posix()}" )
         for path in sorted((ROOT / "Data" / "cyrodiil_knowledge").rglob("*.toml"))

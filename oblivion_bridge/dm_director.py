@@ -34,10 +34,10 @@ def disposition_tier(disposition: int) -> tuple[str, str]:
     if score <= 44:
         return "cold", "Guarded, terse, and skeptical of the speaker's motives."
     if score <= 64:
-        return "neutral", "Civil, practical, and observant; neither warm nor hostile."
+        return "neutral", "Civil, practical, and receptive to friendly banter or genuine charm."
     if score <= 84:
-        return "friendly", "Warm, candid, and willing to share local news or small favors."
-    return "devoted", "Loyal, trusting, and openly supportive; treats the speaker as a close ally."
+        return "friendly", "Warm, candid, flirtatiously receptive if unmarried, and willing to share local news or favors."
+    return "devoted", "Deeply fond, passionate or fiercely loyal; treats the speaker as a trusted partner or close confidant."
 
 
 def role_agenda(actor: Actor, canon: dict[str, Any] | None = None) -> str:

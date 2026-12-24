@@ -54,13 +54,13 @@ def rule(presence: str, player_name: str = "", distance: Any = 0) -> str:
         d = 0
     if presence == FACE:
         return (
-            f"PLAYER FACE TO FACE: {who} (the player) is standing right beside you, about {d} units away. Every speaker "
+            f"PLAYER FACE TO FACE: {who} (the player) is right here with you, about {d} units away. Every speaker "
             f"can see them and knows they hear every word. Speak in front of {who}, never about them as if they were "
             "absent: never call them 'that traveler', 'the stranger', 'the newcomer', 'him', 'her' or 'them'. Anything "
             f"said about {who} is said to them directly, as 'you' (use their name only if you already know them). If "
             f"nobody has acknowledged {who} yet in this scene, one speaker does it early: a word or a question to them, "
-            "a greeting, or asking for some room. Then carry on or change the subject, and leave anything secret unsaid "
-            "while they stand there."
+            "or a greeting. Then carry on or change the subject, and leave anything secret unsaid while they are here. "
+            "Never comment on the player standing, waiting, staring or lingering."
         )
     if presence == NEAR:
         return (
@@ -100,5 +100,6 @@ def apply_listen(perception: Mapping[str, Any], participants: Any, request_data:
         elif presence == NEAR:
             out["stealth_context"] = rule(NEAR, name, out.get("min_distance"))
     except Exception as err:  # never lose a scene over the radius: keep the port's own verdict
+        print(f"[PRESENCE ERROR] presence band failed: {err!r}; the port's own verdict is kept")
         out["presence"] = f"error: {err}"
     return out

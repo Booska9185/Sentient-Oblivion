@@ -15,7 +15,21 @@ import time
 from typing import Any, Callable, Iterator
 from urllib.parse import urlsplit
 
+from .free_only import paid_reason
 from .config import BridgeConfig
+
+import logging as _logging
+
+_log = _logging.getLogger("oblivion_bridge")
+# One generation on the GPU at a time, for every caller (scheduler jobs, the AI DM, NPC-engine line fixes).
+# Re-entrant: a line fix made from inside a streaming reply on the same thread must not deadlock.
+_MODEL_LOCK = threading.RLock()
+_last_end = 0.0
+
+
+def last_model_end() -> float:
+    """time.monotonic() when the last model generation finished (0 before the first)."""
+    return _last_end
 
 LOCAL_BACKENDS = {"local", "openai", "openai_compat"}
 GEMINI_HOST = "generativelanguage.googleapis.com"
@@ -51,7 +65,8 @@ class ModelStream:
         if sock is not None:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
+            except OSError as _err:
+                _logging.getLogger("oblivion_bridge").warning("[backends.py:67] failed: sock.shutdown(socket.SHUT_RDWR): %r", _err)
                 pass
         self._connection.close()
 
@@ -72,7 +87,7 @@ class ModelStream:
             raise BackendError(f"{self._label} stopped with an error while answering{suffix}")
         if self._kind == "gemini":
             parts = ((event.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
-            return [str(part.get("text") or "") for part in parts if isinstance(part, dict)]
+            return [str(part.get("text") or "") for part in parts if isinstance(part, dict) and not part.get("thought")]
         choices = event.get("choices") or []
         delta = (choices[0].get("delta") or {}) if choices else {}
         return [str(delta.get("content") or "")]
@@ -128,36 +143,43 @@ class StreamingBackend:
         user: str,
         max_tokens: int,
         messages: list[dict[str, str]] | None = None,
+        json_object: bool = False,
+        response_schema: dict[str, Any] | None = None,
     ) -> tuple[str, str, str, dict[str, Any], dict[str, str], bool]:
+        dialogue = []
+        for item in messages or ():
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role","user")).strip().lower()
+            if role == "model":
+                role = "assistant"
+            content = str(item.get("content") or "").strip()
+            if role in ("user","assistant") and content:
+                dialogue.append({"role":role,"content":content})
+        if not dialogue or dialogue[-1]["role"] != "user":
+            dialogue.append({"role":"user","content":user.strip() or "Continue with the requested response."})
         if self.kind == "gemini":
             path = f"/v1beta/models/{self.model}:streamGenerateContent?alt=sse&key={self.config.gemini_api_key}"
-            if messages:
-                contents = [
-                    {
-                        "role": "model" if item.get("role") == "assistant" else "user",
-                        "parts": [{"text": str(item.get("content", ""))}],
-                    }
-                    for item in messages
-                    if item.get("role") != "system" and item.get("content")
-                ]
-            else:
-                contents = [{"role": "user", "parts": [{"text": user}]}]
+            contents = []
+            for item in dialogue:
+                role = "model" if item["role"] == "assistant" else "user"
+                if contents and contents[-1]["role"] == role:
+                    contents[-1]["parts"].append({"text":item["content"]})
+                else:
+                    contents.append({"role":role,"parts":[{"text":item["content"]}]})
+            if contents[0]["role"] == "model":
+                contents.insert(0,{"role":"user","parts":[{"text":"Continue our conversation."}]})
             payload: dict[str, Any] = {
                 "system_instruction": {"parts": [{"text": system}]},
                 "contents": contents or [{"role": "user", "parts": [{"text": user}]}],
                 "generationConfig": {"temperature": 0.7, "maxOutputTokens": max_tokens},
             }
+            if json_object:
+                payload["generationConfig"]["responseMimeType"] = "application/json"
             return "The Gemini service", GEMINI_HOST, path, payload, {}, True
         parts = urlsplit(self.config.openai_base_url.rstrip("/"))
         headers = {"Authorization": f"Bearer {self.config.openai_api_key}"} if self.config.openai_api_key else {}
-        if messages:
-            wire_messages = [{"role": "system", "content": system}] + [
-                {"role": str(item.get("role", "user")), "content": str(item.get("content", ""))}
-                for item in messages
-                if item.get("role") != "system" and item.get("content")
-            ]
-        else:
-            wire_messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        wire_messages = [{"role":"system","content":system}] + dialogue
         payload = {
             "model": self.model,
             "stream": True,
@@ -165,13 +187,51 @@ class StreamingBackend:
             "max_tokens": max_tokens,
             "messages": wire_messages,
         }
+        if response_schema is not None:
+            payload["response_format"] = {"type": "json_schema", "json_schema": {"name": "sentient_turns", "strict": True, "schema": response_schema}}
+        if parts.hostname == "openrouter.ai" and self.model.endswith(":free"):
+            payload["provider"] = {"require_parameters": True, "max_price": {"prompt": 0, "completion": 0}}
+            payload["reasoning"] = {"enabled": False}
+        if json_object and response_schema is None:
+            # The server's grammar keeps the reply valid JSON (no fences, no trailing commas).
+            payload["response_format"] = {"type": "json_schema",
+                                          "json_schema": {"name": "reply", "schema": {"type": "object"}}}
         if parts.hostname in ("127.0.0.1", "localhost"):
             # LM Studio thinks by default; hidden reasoning can return empty dialogue.
             payload["reasoning_effort"] = "none"
+            if not json_object and self.model == "huihui-qwythos-9b-claude-mythos-5-1m-abliterated":
+                if wire_messages and wire_messages[0]["role"] == "system":
+                    instruction = wire_messages[0]["content"] or ""
+                    if "Rated-M adult world & romance:" in instruction:
+                        wire_messages[0]["content"] = instruction.replace(
+                            "Rated-M adult world & romance:",
+                            "Rated-M adult world & romance: When the scene calls for it, speak plainly about "
+                            "fictional violence, wounds and gore without euphemisms. Explicit sexual dialogue "
+                            "about intimacy is welcome only between clearly adult, consenting characters. "
+                            "Respect refusal immediately. Stay in character and use spoken words only.",
+                            1,
+                        )
+                payload.update(temperature=0.7, top_p=0.9, min_p=0.03, repeat_penalty=1.05)
+            elif not json_object:
+                # Spoken lines: cut low-odds junk tokens (min_p) and stop the small model looping on one phrase.
+                payload.update(temperature=0.8, min_p=0.05, top_p=0.95, repeat_penalty=1.1)
         label = f"The local model at {self.config.openai_base_url.rstrip('/')}"
         return label, parts.netloc, f"{parts.path}/chat/completions", payload, headers, parts.scheme == "https"
 
-    def stream(
+    def stream(self, system: str, user: str, **kwargs: Any) -> Iterator[str]:
+        """Yield reply text, waiting for any other generation to finish first (one GPU job at a time)."""
+        global _last_end
+        asked = time.monotonic()
+        with _MODEL_LOCK:
+            waited = time.monotonic() - asked
+            if waited > 2.0:
+                _log.info("[MODEL PACING] waited %.1f s for another generation to finish", waited)
+            try:
+                yield from self._stream_unlocked(system, user, **kwargs)
+            finally:
+                _last_end = time.monotonic()
+
+    def _stream_unlocked(
         self,
         system: str,
         user: str,
@@ -181,10 +241,14 @@ class StreamingBackend:
         total_timeout: float,
         opened: Callable[[ModelStream], None] | None = None,
         messages: list[dict[str, str]] | None = None,
+        json_object: bool = False,
+        response_schema: dict[str, Any] | None = None,
     ) -> Iterator[str]:
         """Yield reply text. opened(stream) receives the ModelStream so another thread can cancel it."""
-        label, netloc, path, payload, headers, secure = self._target(system, user, max_tokens, messages=messages)
+        label, netloc, path, payload, headers, secure = self._target(system, user, max_tokens, messages=messages, json_object=json_object, response_schema=response_schema)
         hint = "Check the network connection." if self.kind == "gemini" else "Start it, or change the Backend setting."
+        if refusal := paid_reason(f"{'https' if secure else 'http'}://{netloc}", self.model):
+            raise BackendError(refusal)
         connection_type = http.client.HTTPSConnection if secure else http.client.HTTPConnection
         connection = connection_type(netloc, timeout=min(first_token_timeout, total_timeout))
         model_stream = ModelStream(connection, self.kind, label, first_token_timeout, total_timeout)

@@ -11,6 +11,7 @@
 5. ``WorldKnowledgeStore`` — live-reloading user overrides (``world_knowledge.txt``).
 """
 from __future__ import annotations
+import logging as _logging
 
 import csv
 import json
@@ -185,7 +186,8 @@ class CanonIndex:
                 if mtime == self._mtime and self.npcs:
                     return
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+            except (OSError, ValueError) as _err:
+                _logging.getLogger("oblivion_bridge").warning("[lore.py:188] failed: mtime = self.path.stat().st_mtime: %r", _err)
                 return
             if not isinstance(raw, dict):
                 return
@@ -432,7 +434,8 @@ class CuratedLoreLibrary:
         for path in sorted(self.folder.glob("*.toml")):
             try:
                 data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
-            except (OSError, tomllib.TOMLDecodeError):
+            except (OSError, tomllib.TOMLDecodeError) as _err:
+                _logging.getLogger("oblivion_bridge").warning("[lore.py:435] failed: data = tomllib.loads(path.read_text(encoding='utf-8-sig')): %r", _err)
                 continue
             for raw in data.get("entry", []):
                 eid = str(raw.get("id", "")).strip()
@@ -548,7 +551,8 @@ class NotableBioLibrary:
         for path in sorted(self.folder.glob("*.toml")):
             try:
                 data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
-            except (OSError, tomllib.TOMLDecodeError):
+            except (OSError, tomllib.TOMLDecodeError) as _err:
+                _logging.getLogger("oblivion_bridge").warning("[lore.py:551] failed: data = tomllib.loads(path.read_text(encoding='utf-8-sig')): %r", _err)
                 continue
             for raw in data.get("bio", []):
                 plugin = str(raw.get("plugin", "")).strip().lower()
@@ -593,7 +597,8 @@ class ActionLookupIndex:
             return
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError) as _err:
+            _logging.getLogger("oblivion_bridge").warning("[lore.py:596] failed: raw = json.loads(self.path.read_text(encoding='utf-8')): %r", _err)
             return
         if isinstance(raw, dict):
             se_item_keys = (
@@ -888,16 +893,19 @@ class FactionDirectory:
                     elif st == "DATA" and len(hx) >= 2:
                         try:
                             entry["hidden"] = bool(int(hx[:2], 16) & 0x01)
-                        except ValueError:
+                        except ValueError as _err:
+                            _logging.getLogger("oblivion_bridge").warning("[lore.py:891] failed: entry['hidden'] = bool(int(hx[:2], 16) & 1): %r", _err)
                             pass
                     elif st == "RNAM" and len(hx) >= 8:
                         try:
                             entry["_cur_rank"] = struct.unpack("<i", bytes.fromhex(hx[:8]))[0]
-                        except ValueError:
+                        except ValueError as _err:
+                            _logging.getLogger("oblivion_bridge").warning("[lore.py:896] failed: entry['_cur_rank'] = struct.unpack('<i', bytes.fromhex(hx[:8]))[0]: %r", _err)
                             pass
                     elif st in {"MNAM", "FNAM"} and row.get("text") and "_cur_rank" in entry:
                         entry["ranks"].setdefault(entry["_cur_rank"], str(row["text"]).strip())
-        except (OSError, UnicodeError, csv.Error):
+        except (OSError, UnicodeError, csv.Error) as _err:
+            _logging.getLogger("oblivion_bridge").warning("[lore.py:900] failed: with self.csv_path.open('r', encoding='utf-8-sig', newline='') as stre: %r", _err)
             return
 
         member_counts: dict[str, int] = {}
@@ -1100,7 +1108,8 @@ def retrieve_lore(root: Path, request_text: str, npc_name: str, limit: int = 6) 
                     score = sum(lower.count(term) for term in terms)
                     if score:
                         scored.append((score, f"{path.name}: {text[:360]}"))
-        except (OSError, UnicodeError, csv.Error):
+        except (OSError, UnicodeError, csv.Error) as _err:
+            _logging.getLogger("oblivion_bridge").warning("[lore.py:1103] failed: with path.open('r', encoding='utf-8-sig', newline='') as stream: for r: %r", _err)
             continue
     scored.sort(key=lambda item: item[0], reverse=True)
     for _, text in scored[: max(0, limit - len(hits))]:

@@ -333,7 +333,11 @@ def main() -> int:
     parser.add_argument("--no-browser", action="store_true", help="Do not auto-open the Web Control Panel in browser")
     args = parser.parse_args()
 
-    config = BridgeConfig.from_root(args.game_root)
+    game_root = (args.game_root or Path(__file__).resolve().parent.parent).resolve()
+    os.environ["SENTIENT_GAME_ROOT"] = str(game_root)
+    os.environ["OBLIVION_ROOT"] = str(game_root)
+    os.environ["SENTIENT_GAME"] = "oblivion"
+    config = BridgeConfig.from_root(game_root)
     _configure_logging(config)
     console.init_windows_terminal("Sentient Cyrodiil 2.0")
     console.attach(sys.stdout)
